@@ -8,6 +8,8 @@ import { canSpeak, japaneseVoices, onVoicesChanged, assignVoices, speak, stopSpe
 
 const storageKey = 'serifuPartner.v6';
 const LEAD_IN = 3; // 自分の台詞から始めるとき、いくつ前の台詞から流すか
+// iPhone・iPad（iPadはMacと名乗ることがある）。ここではブラウザの種類によらず同じ音声認識が使われる
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 
 const $ = selector => document.querySelector(selector);
@@ -18,7 +20,7 @@ const elements = {
   pause: $('#pauseSelect'), pauseRow: $('#pauseRow'),
   voice: $('#voiceSelect'), rate: $('#rateInput'), rateOutput: $('#rateOutput'),
   varyVoices: $('#varyVoices'), roleVoices: $('#roleVoices'),
-  start: $('#startButton'), recognitionNote: $('#recognitionNote'),
+  start: $('#startButton'), mic: $('#micButton'), recognitionNote: $('#recognitionNote'),
   garbled: $('#garbledNote'), roleFixes: $('#roleFixes'),
   pdfInput: $('#pdfInput'), uploadZone: $('#uploadZone'), choosePdf: $('#choosePdfButton'),
   pdfProgress: $('#pdfProgress'), pdfProgressLabel: $('#pdfProgressLabel'),
@@ -53,6 +55,11 @@ let recognition = null;
 let recognitionRun = 0;
 let recognitionBlocked = false;
 let recognitionFailures = 0;
+let recognitionHeardOnce = false; // この稽古で一度でもマイクが動いたか
+let silentRestarts = 0;
+let micWatchdog = null;
+let micReleased = Promise.resolve(); // 前のマイクが完全に閉じるのを待つため
+const micLog = [];
 let advanceTimer = null;
 let isMuted = false;
 let wakeLock = null;
@@ -68,6 +75,10 @@ let parseTimer = null;
 
 restoreSettings();
 if (!SpeechRecognition) elements.recognitionNote.hidden = false;
+if (isIOS) {
+  elements.pdfInput.removeAttribute('accept'); // Googleドライブなどのファイルが灰色になって選べないのを防ぐ。中身は読み込むときに確かめる
+  $('#iosFileHelp').hidden = false;
+}
 onVoicesChanged(refreshVoices);
 
 elements.script.addEventListener('input', () => {
@@ -108,7 +119,16 @@ elements.brand.addEventListener('click', event => {
   event.preventDefault();
   if (elements.rehearsal.hidden) returnToSetup(); else leaveRehearsal();
 });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && !elements.rehearsal.hidden) requestWakeLock(); });
+elements.mic.addEventListener('click', restartMic);
+$('#copyLogButton').addEventListener('click', copyMicLog);
+document.addEventListener('visibilitychange', () => {
+  if (elements.rehearsal.hidden) return;
+  logMic(document.visibilityState);
+  if (document.visibilityState !== 'visible') return;
+  requestWakeLock();
+  const cue = cues[currentIndex];
+  if (recognition && isListeningTurn(cue)) startRecognition(cue); // 画面を離れるとマイクが切れるので、つなぎ直す
+});
 if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 
 // ---------- PDF ----------
@@ -116,10 +136,16 @@ if ('serviceWorker' in navigator) window.addEventListener('load', () => navigato
 async function handlePdfFile(file) {
   elements.pdfInput.value = '';
   if (!file || isReadingPdf) return;
-  if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) return showToast('PDFファイルを選んでください');
   if (file.size > 50 * 1024 * 1024) return showToast('50MB以下のPDFを選んでください');
-  setReading(true, file.name, 'ページ数を確認中');
+  setReading(true, file.name, 'ファイルを取り込み中');
   try {
+    // クラウド上のファイルは後から読めなくなることがあるので、先に全部手元へ取り込む
+    let bytes;
+    try { bytes = await file.arrayBuffer(); } catch { throw new Error('NOT_LOADED'); }
+    if (!bytes.byteLength) throw new Error('NOT_LOADED');
+    if (!new TextDecoder('latin1').decode(bytes.slice(0, 1024)).includes('%PDF-')) throw new Error('NOT_PDF');
+    file = new File([bytes], file.name || '台本.pdf', { type: 'application/pdf' });
+    setReading(true, file.name, 'ページ数を確認中');
     const pages = await getPdfPageCount(file);
     pdf = { name: file.name, pages, file, start: 1, end: pages };
     elements.script.value = '';
@@ -171,6 +197,8 @@ function reportPdfError(error) {
   console.error('PDF read failed', error);
   const messages = {
     PasswordException: 'パスワードを解除したPDFをお使いください',
+    NOT_PDF: 'PDFではないファイルです。PDFの台本を選んでください',
+    NOT_LOADED: 'ファイルを取り込めませんでした。一度スマホの中に保存してから選んでください',
     NO_TEXT: '画像だけのPDFのため、文字を取得できません（文字認識〔OCR〕済みのPDFが必要です）',
     GARBLED: 'PDFの中の文字情報が壊れていて読み取れません。元の文書からPDFを作り直してください'
   };
@@ -372,9 +400,12 @@ async function startRehearsal() {
   testResults = new Map();
   recognitionBlocked = false;
   recognitionFailures = 0;
+  recognitionHeardOnce = false;
+  silentRestarts = 0;
   isMuted = false;
   elements.sound.textContent = '♪';
   elements.sound.setAttribute('aria-label', '音声を停止');
+  elements.toast.classList.remove('show');
   showScreen(elements.rehearsal);
   requestWakeLock();
   processCue();
@@ -407,6 +438,7 @@ function processCue() {
   elements.direction.hidden = true;
   elements.comparisonPanel.hidden = true;
   elements.answer.hidden = true;
+  elements.mic.hidden = true;
   elements.back.disabled = currentIndex <= startIndex;
   elements.next.textContent = '次へ';
   elements.next.hidden = false;
@@ -430,7 +462,10 @@ function beginPartnerCue(cue) {
   }
   elements.next.hidden = true;
   elements.notice.textContent = '相手役が話しています。';
-  speak(cue.spoken, speechOptions(cue.speaker), () => advanceAfter(cue, 40));
+  micReleased.then(() => { // マイクが閉じきる前に読み上げると、iPhoneで音が出なかったり次のマイクが止まったりする
+    if (cues[currentIndex] !== cue || elements.rehearsal.hidden || isMuted) return;
+    speak(cue.spoken, speechOptions(cue.speaker), () => advanceAfter(cue, 40));
+  });
 }
 
 function beginUserCue(cue) {
@@ -444,6 +479,7 @@ function beginUserCue(cue) {
     return;
   }
   elements.answer.hidden = mode !== 'improv';
+  elements.mic.hidden = !SpeechRecognition;
   elements.next.textContent = mode === 'test' ? '回答を記録して次へ' : mode === 'run' ? '次へ（手動）' : '次へ';
   if (!SpeechRecognition || recognitionBlocked) {
     elements.cue.textContent = '台詞をどうぞ';
@@ -493,6 +529,7 @@ function revealAnswer() {
   if (!cue || !isRoleLine(cue.speaker, activeRole)) return;
   stopRecognition();
   answerRevealed = true;
+  elements.mic.hidden = true;
   if (currentTranscript) {
     const diff = diffTexts(cue.spoken, currentTranscript);
     renderDiff(elements.comparisonHeard, diff.heard, 'extra');
@@ -510,32 +547,64 @@ function revealAnswer() {
   elements.notice.textContent = '違いを確認したら「次へ」を押してください。';
 }
 
+function isListeningTurn(cue) {
+  return Boolean(cue) && cues[currentIndex] === cue && !elements.rehearsal.hidden && !answerRevealed && Boolean(cue.spoken) && isRoleLine(cue.speaker, activeRole);
+}
+
+// 相手役の声や前のマイクが終わりきってから、新しいマイクを開く
 function startRecognition(cue) {
-  if (!SpeechRecognition || recognitionBlocked || cues[currentIndex] !== cue) return;
+  if (!SpeechRecognition || recognitionBlocked || !isListeningTurn(cue)) return;
   stopRecognition();
   const run = ++recognitionRun;
-  const accumulator = createTranscriptAccumulator(currentTranscript);
-  recognition = new SpeechRecognition();
-  recognition.lang = 'ja-JP';
-  recognition.continuous = true;
-  recognition.interimResults = true;
-  recognition.maxAlternatives = 3;
   elements.listeningPrompt.hidden = false;
   elements.listeningPrompt.textContent = 'マイクを準備しています';
   elements.cueCard.classList.add('is-arming');
+  micReleased.then(() => setTimeout(() => {
+    if (run === recognitionRun && isListeningTurn(cue)) openMic(cue, run);
+  }, isIOS ? 250 : 0));
+}
 
-  recognition.onstart = () => {
+function openMic(cue, run) {
+  const accumulator = createTranscriptAccumulator(currentTranscript);
+  const mic = new SpeechRecognition();
+  recognition = mic;
+  mic.lang = 'ja-JP';
+  mic.continuous = true;
+  mic.interimResults = true;
+  mic.maxAlternatives = 3;
+  let failed = false;
+
+  // 何の知らせもないままマイクが止まることがあるので、見張って開き直す
+  const watch = delay => {
+    clearTimeout(micWatchdog);
+    micWatchdog = setTimeout(() => {
+      if (run !== recognitionRun) return;
+      silentRestarts += 1;
+      logMic(`no-response x${silentRestarts}`);
+      if (silentRestarts > 6) return pauseMic('声が届いていません。「マイクを入れ直す」を押してから、台詞をどうぞ。');
+      startRecognition(cue);
+    }, delay);
+  };
+  const retry = () => setTimeout(() => { if (run === recognitionRun) startRecognition(cue); }, 180 + recognitionFailures * 300);
+
+  mic.onstart = () => {
     if (run !== recognitionRun) return;
+    logMic('start');
     elements.cueCard.classList.remove('is-arming');
     elements.cueCard.classList.add('is-listening');
     elements.listeningState.textContent = '● 聞いています';
     elements.listeningState.classList.add('active');
     elements.listeningPrompt.textContent = '台詞をどうぞ';
     if (!currentTranscript) elements.cue.textContent = '聞いています…';
+    if (isIOS) watch(9000); else clearTimeout(micWatchdog);
   };
-  recognition.onresult = event => {
+  mic.onresult = event => {
     if (run !== recognitionRun) return;
+    if (!recognitionHeardOnce || silentRestarts || recognitionFailures) logMic('result');
+    recognitionHeardOnce = true;
     recognitionFailures = 0;
+    silentRestarts = 0;
+    if (isIOS) watch(9000);
     const heard = accumulator.update(Array.from(event.results, result => bestAlternative(result, cue.spoken)));
     if (!heard || heard === currentTranscript) return;
     currentTranscript = heard;
@@ -544,32 +613,86 @@ function startRecognition(cue) {
     elements.cueCard.classList.add('has-transcript');
     if (mode === 'run') advanceAfter(cue, pauseSeconds() * 1000); // 声が続くかぎり、待ち時間は数え直す
   };
-  recognition.onerror = event => {
+  mic.onerror = event => {
     if (run !== recognitionRun) return;
-    if (event.error === 'not-allowed' || event.error === 'service-not-allowed' || event.error === 'audio-capture') {
-      recognitionBlocked = true;
-      elements.cue.textContent = '台詞をどうぞ';
-      elements.notice.textContent = 'マイクを使えないため、ボタンで進めてください。';
+    logMic(`error ${event.error}`);
+    if (event.error === 'aborted' || event.error === 'no-speech') return;
+    failed = true;
+    recognitionFailures += 1;
+    const denied = event.error === 'not-allowed' || event.error === 'service-not-allowed';
+    if (denied && !recognitionHeardOnce) {
+      pauseMic(isIOS
+        ? 'マイクを使えません。許可を確かめて「マイクを入れ直す」を押すか、ボタンで進めてください。'
+        : 'マイクを使えないため、ボタンで進めてください。');
       showToast('マイクの許可を確認してください');
-    } else if (event.error !== 'aborted' && event.error !== 'no-speech') {
-      recognitionFailures += 1;
-      elements.notice.textContent = '声を認識できませんでした。もう一度どうぞ。';
-      if (recognitionFailures >= 4) {
-        recognitionBlocked = true;
-        elements.cue.textContent = currentTranscript || '台詞をどうぞ';
-        elements.notice.textContent = '音声認識につながりません。ボタンで進めてください。';
-      }
-    }
+    } else if (recognitionFailures >= 4) {
+      pauseMic('マイクが止まりました。「マイクを入れ直す」を押すと続けられます。');
+    } else elements.notice.textContent = 'マイクをつなぎ直しています。';
   };
-  recognition.onend = () => {
+  mic.onend = () => {
     if (run !== recognitionRun) return;
+    logMic('end');
+    clearTimeout(micWatchdog);
     elements.listeningState.classList.remove('active');
     elements.listeningState.textContent = '';
     elements.cueCard.classList.remove('is-listening', 'is-arming');
     elements.listeningPrompt.hidden = true;
-    if (cues[currentIndex] === cue && !answerRevealed && !recognitionBlocked) setTimeout(() => { if (run === recognitionRun) startRecognition(cue); }, 180);
+    if (isListeningTurn(cue) && !recognitionBlocked) retry();
   };
-  try { recognition.start(); } catch { /* すでに開始している */ }
+  watch(4000);
+  try { mic.start(); } catch (error) {
+    logMic(`start-failed ${error.name}`);
+    if (!failed) recognitionFailures += 1;
+    if (recognitionFailures >= 4) pauseMic('マイクが止まりました。「マイクを入れ直す」を押すと続けられます。');
+    else retry();
+  }
+}
+
+// 自動での立て直しをあきらめ、入れ直しのボタンを待つ
+function pauseMic(message) {
+  recognitionBlocked = true;
+  stopRecognition();
+  elements.cue.textContent = currentTranscript || '台詞をどうぞ';
+  elements.notice.textContent = message;
+}
+
+function restartMic() {
+  const cue = cues[currentIndex];
+  if (!isListeningTurn(cue)) return;
+  logMic('button');
+  clearTimeout(advanceTimer);
+  stopSpeaking();
+  recognitionBlocked = false;
+  recognitionFailures = 0;
+  silentRestarts = 0;
+  currentTranscript = '';
+  elements.cueCard.classList.remove('has-transcript');
+  elements.cue.classList.remove('is-long');
+  elements.cue.textContent = 'マイクを準備しています…';
+  elements.notice.textContent = '台詞の頭からどうぞ。';
+  if (recognition) return startRecognition(cue);
+  openMic(cue, ++recognitionRun); // iPhoneでは、押した瞬間に開くのがいちばん確実
+}
+
+// 困ったときに送ってもらう記録。台詞や台本の中身は入れない
+function logMic(event) {
+  micLog.push(`${new Date().toLocaleTimeString('ja-JP', { hour12: false })} ${currentIndex + 1}行目 ${event}`);
+  if (micLog.length > 80) micLog.shift();
+}
+
+async function copyMicLog() {
+  const text = ['セリフパートナー 動作の記録', navigator.userAgent, `音声認識 ${SpeechRecognition ? 'あり' : 'なし'}／声 ${japaneseVoices().length}種類／モード ${mode}`, ...micLog].join('\n');
+  try {
+    await navigator.clipboard.writeText(text);
+    const button = $('#copyLogButton'); // 知らせは説明画面の裏に隠れるので、ボタンの文字で伝える
+    button.textContent = 'コピーしました。貼り付けて送れます';
+    setTimeout(() => { button.textContent = '動作の記録をコピー'; }, 4000);
+  } catch {
+    const box = $('#logText');
+    box.hidden = false;
+    box.value = text;
+    box.select();
+  }
 }
 
 // 同じ音の別表記が候補にあれば、台本に近いほうを採る
@@ -582,13 +705,21 @@ function bestAlternative(result, expected) {
 
 function stopRecognition() {
   recognitionRun += 1;
+  clearTimeout(micWatchdog);
   elements.listeningState.classList.remove('active');
+  elements.listeningState.textContent = '';
   elements.cueCard.classList.remove('is-arming', 'is-listening');
   elements.listeningPrompt.hidden = true;
   if (!recognition) return;
-  recognition.onend = null;
-  try { recognition.abort(); } catch { /* すでに停止している */ }
+  const mic = recognition;
   recognition = null;
+  mic.onstart = mic.onresult = null;
+  mic.onerror = () => {};
+  micReleased = new Promise(resolve => {
+    mic.onend = resolve;
+    setTimeout(resolve, 600); // 終わりの知らせが来ないこともある
+  });
+  try { mic.abort(); } catch { /* すでに停止している */ }
 }
 
 function moveNext() {
@@ -623,10 +754,13 @@ function replayPartner() {
   clearTimeout(advanceTimer);
   stopRecognition();
   elements.notice.textContent = '相手役の台詞をもう一度、受け取ってください。';
-  speak(partner.spoken, speechOptions(partner.speaker), () => {
-    if (cues[currentIndex] !== current) return;
-    if (current === partner) advanceAfter(current, 40);
-    else if (!answerRevealed && current.spoken) startRecognition(current);
+  micReleased.then(() => {
+    if (cues[currentIndex] !== current || elements.rehearsal.hidden) return;
+    speak(partner.spoken, speechOptions(partner.speaker), () => {
+      if (cues[currentIndex] !== current) return;
+      if (current === partner) advanceAfter(current, 40);
+      else startRecognition(current);
+    });
   });
 }
 

@@ -50,6 +50,14 @@
             </div>
             <button id="choosePdfButton" class="secondary-button choose-file-button" type="button">PDFを選ぶ</button>
             <p class="upload-limit">文字情報を含むPDF・50MBまで</p>
+            <details id="iosFileHelp" class="file-help" hidden>
+              <summary>Googleドライブの台本を選べないとき</summary>
+              <ol>
+                <li>Googleドライブのアプリで台本の「…」を押し、「アプリで開く」か「コピーを送信」を選ぶ</li>
+                <li>「"ファイル"に保存」を選び、「このiPhone内」に保存する</li>
+                <li>ここに戻って「PDFを選ぶ」→「ファイルを選択」で、保存した台本を選ぶ</li>
+              </ol>
+            </details>
           </div>
 
           <div id="pdfProgress" class="pdf-progress" hidden aria-live="polite">
@@ -191,6 +199,7 @@
         <div class="rehearsal-actions">
           <button id="backButton" class="secondary-button small" type="button">ひとつ戻る</button>
           <button id="answerButton" class="secondary-button" type="button" hidden>正解を見る</button>
+          <button id="micButton" class="secondary-button" type="button" hidden>マイクを入れ直す</button>
           <button id="replayButton" class="secondary-button" type="button">相手役をもう一度</button>
           <button id="nextButton" class="primary-button next-button" type="button">次へ</button>
         </div>
@@ -225,6 +234,9 @@
         <li><span>3</span><div><b>練習方法を選ぶ</b><p>即興は正解と比較、通しは決めた間を待って自動で進行、テストは最後に結果を保存できます。</p></div></li>
       </ol>
       <p class="dialog-tip">iPhoneではSafari、AndroidではChromeの最新版をおすすめします。音声認識が使えない端末でも手動進行で練習できます。</p>
+      <p class="dialog-tip">マイクが止まったら「マイクを入れ直す」を押してください。直らないときは、下のボタンで記録をコピーして送ってください。台詞や台本の中身は入りません。</p>
+      <button id="copyLogButton" class="secondary-button" type="button">動作の記録をコピー</button>
+      <textarea id="logText" class="log-text" hidden readonly aria-label="動作の記録"></textarea>
       <button class="primary-button" value="close">わかりました</button>
     </form>
   </dialog>

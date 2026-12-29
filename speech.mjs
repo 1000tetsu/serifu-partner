@@ -2,6 +2,7 @@
 const synth = window.speechSynthesis;
 const PITCHES = [1, 0.75, 1.3, 0.88, 1.15];
 let run = 0;
+let speaking = null;
 
 export const canSpeak = Boolean(synth);
 
@@ -35,7 +36,7 @@ export function assignVoices(roles, { override = {}, vary = true, base = '' } = 
 
 export function stopSpeaking() {
   run += 1;
-  if (synth) synth.cancel();
+  if (synth && (synth.speaking || synth.pending)) synth.cancel();
 }
 
 // iPhoneでは、ボタンを押した瞬間に一度声を出さないと読み上げが許可されない
@@ -59,8 +60,23 @@ export function speak(text, { voice = null, pitch = 1, rate = 1 } = {}, onend = 
     utterance.rate = rate;
     utterance.pitch = pitch;
     if (voice) utterance.voice = voice;
-    utterance.onend = next;
-    utterance.onerror = next;
+    // iPhoneでは終わりの知らせが来ないことがある。声が止まって1.5秒たったら終わったとみなす
+    let finished = false;
+    let quiet = 0;
+    const timer = setInterval(() => {
+      if (current !== run) return clearInterval(timer);
+      quiet = synth.speaking || synth.pending ? 0 : quiet + 1;
+      if (quiet >= 3) finish();
+    }, 500);
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearInterval(timer);
+      next();
+    };
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    speaking = utterance; // 途中で片づけられて知らせが消えるのを防ぐ
     synth.speak(utterance);
   };
   next();
