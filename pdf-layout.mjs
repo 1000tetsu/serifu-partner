@@ -147,6 +147,11 @@ function reconstructVertical(pages) {
   const body = weightedMode(pages.map(page => [page.body, page.columns.length])) || 10;
   const pitch = median(pages.flatMap(page => page.columns.slice(1).map((column, i) => page.columns[i].x - column.x)).filter(gap => gap > body)) || body * 1.8;
   const layout = detectCueLayout(all, body);
+  layout.bottom = commonBottom(all, body);
+  if (layout.type === 'gap') {
+    layout.names = countHeadNames(all, layout, body);
+    layout.wrap = wrapIndent(pages, layout, body);
+  }
   // ト書きが台詞より深く字下げされた台本なら、ふりがなで行間が広がっていても続きと判断できる
   const deeper = all.filter(column => column.top > layout.start + body * 1.2 && column.top < layout.start + body * 5).length;
   const spaced = pages.flatMap(page => page.columns.filter((column, i) => i > 0
@@ -236,18 +241,66 @@ function readHead(column, layout, body) {
     return head && { speaker: head.speaker, text: head.rest };
   }
   if (layout.type !== 'gap' || Math.abs(column.top - layout.top) > body * 0.7) return null;
+  const split = nameSplit(column, layout, body);
+  if (!split) return null;
+  const speaker = cleanName(joinSegments(column, split));
+  return { speaker, text: column.segments.slice(split).map(segment => segment.text).join('　'), dialogueTop: column.segments[split].start };
+}
+
+function joinSegments(column, count) {
+  return column.segments.slice(0, count).map(segment => segment.text).join('');
+}
+
+// 役名が何番目の区切りまでかを決める。「ト　ム」のように字間の空いた役名と、
+// 「ニーナ　ええ。　そう」のように台詞の中に空白がある行の両方を扱う。
+function nameSplit(column, layout, body) {
+  if (column.segments.length < 2) return 0;
   let split = column.segments.findIndex(segment => segment.start >= layout.start - body * 0.7);
   if (split < 0) split = 1;
-  if (split < 1 || split >= column.segments.length) return null;
-  const speaker = cleanName(column.segments.slice(0, split).map(segment => segment.text).join(''));
-  if (!isPossibleName(speaker)) return null;
-  return { speaker, text: column.segments.slice(split).map(segment => segment.text).join('　'), dialogueTop: column.segments[split].start };
+  const names = layout.names;
+  if (split > 1 && names && (names.get(cleanName(column.segments[0].text)) || 0) >= 2
+    && (names.get(cleanName(joinSegments(column, split))) || 0) < 2) split = 1;
+  while (split > 1 && !isPossibleName(joinSegments(column, split))) split -= 1;
+  return split >= 1 && isPossibleName(joinSegments(column, split)) ? split : 0;
+}
+
+function countHeadNames(columns, layout, body) {
+  const names = new Map();
+  for (const column of columns) {
+    if (Math.abs(column.top - layout.top) > body * 0.7) continue;
+    const split = nameSplit(column, layout, body);
+    if (split) names.set(cleanName(joinSegments(column, split)), (names.get(cleanName(joinSegments(column, split))) || 0) + 1);
+  }
+  return names;
+}
+
+function isFull(column, layout, body) {
+  return column.bottom >= layout.bottom - body * 2.6;
+}
+
+// 下端まで埋まった行の次の行が、いちばん多く始まる高さ＝続きの行の高さ
+function wrapIndent(pages, layout, body) {
+  const tops = pages.flatMap(page => page.columns.filter((column, i) => i > 0 && isFull(page.columns[i - 1], layout, body)
+    && column.top >= layout.top - body * 0.7 && column.top <= layout.start + body * 0.75 && !readHead(column, layout, body)).map(column => column.top));
+  if (!tops.length) return null;
+  const near = top => tops.filter(other => Math.abs(other - top) <= body * 0.5).length;
+  return tops.reduce((best, top) => (near(top) > near(best) ? top : best));
 }
 
 function continues(cue, column, previousColumn, contiguous, layout, body) {
   if (layout.type === 'bracket') return isOpen(cue.text) && column.top > layout.top + body * 0.5 && cue.text.length < 1500;
   if (!contiguous || !previousColumn) return false;
+  // 続きの行が役名と同じ高さや1字下げから始まる台本もある。前の行が下端まで埋まっていれば、文の途中とみなす
+  // ただし、余白を残して文が終わっていれば、次の行は別の段落（ト書きなど）
+  const ended = /[。！？!?]$/.test(previousColumn.text) && previousColumn.bottom < layout.bottom - body * 0.9;
+  if (layout.wrap !== null && !ended && isFull(previousColumn, layout, body) && Math.abs(column.top - layout.wrap) <= body * 0.75) return true;
   return Math.abs(column.top - layout.start) <= body * 0.75 || Math.abs(column.top - (cue.dialogueTop ?? layout.start)) <= body * 0.75;
+}
+
+// 本文の行の下端（たまたま1行だけ長い列には引きずられない）
+function commonBottom(columns, body) {
+  const bottoms = columns.map(column => column.bottom).sort((a, b) => b - a);
+  return bottoms.find((bottom, i) => i + 1 < bottoms.length && bottom - bottoms[i + 1] <= body) ?? bottoms[0] ?? 0;
 }
 
 function isOpen(text) {
