@@ -5,12 +5,85 @@ const SCENE_ROW = /^(?:[○◯●■□◆◇★☆#＃]|第?[一二三四五六
 const OPEN = /[「『]/g;
 const CLOSE = /[」』]/g;
 
-export function reconstructDocument(pageInputs) {
+export function reconstructDocument(pageInputs, chosenNames = []) {
+  return analyzeDocument(pageInputs, chosenNames).text;
+}
+
+// chosenNames: 使う人が選んだ役名。あれば、その名前だけを手がかりに読む
+export function analyzeDocument(pageInputs, chosenNames = []) {
   const pages = pageInputs.map(preparePage);
+  const chosen = [...new Set(chosenNames.map(cleanName).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const sheets = pages.map(page => (page.vertical ? page.columns : horizontalLines(page.glyphs, page.body)));
+  return { text: reconstruct(pages, chosen), sheets, candidates: nameCandidates(sheets) };
+}
+
+function reconstruct(pages, chosen) {
   const verticalPages = pages.filter(page => page.vertical);
   // 本文が縦書きの台本では、横書きの表紙・奥付は台詞ではないので読まない。
-  if (verticalPages.length >= Math.max(1, pages.length * 0.4)) return reconstructVertical(verticalPages);
+  if (verticalPages.length >= Math.max(1, pages.length * 0.4)) return reconstructVertical(verticalPages, chosen);
+  if (chosen.length) return reconstructHorizontalCues(pages, chosen);
   return reconstructHorizontalCues(pages) || pages.map(page => reconstructHorizontal(page.glyphs)).filter(Boolean).join('\n');
+}
+
+// 役名かもしれない言葉：行の頭で繰り返し出てくるもの（多い順）
+function nameCandidates(sheets) {
+  const counts = new Map();
+  const add = value => {
+    const name = cleanName(value || '');
+    if (name && Array.from(name).length <= 10 && isPossibleName(name)) counts.set(name, (counts.get(name) || 0) + 1);
+  };
+  const texts = sheets.flat().map(line => line.text);
+  for (const line of sheets.flat()) {
+    const labeled = bracketHead(line.text)?.speaker || line.text.match(/^([^「」『』。、！？!?…：:]{1,12}?)\s*[：:]/)?.[1];
+    add(labeled || (line.segments?.length > 1 ? line.segments[0].text : line.lead || line.text.match(/^(\S{1,10})[\t　]/)?.[1] || (line.text.length <= 8 ? line.text : '')));
+  }
+  for (const name of repeatedPrefixes(texts)) if (!counts.has(name)) counts.set(name, texts.filter(text => text.startsWith(name)).length);
+  return [...counts].filter(([, count]) => count >= 2).sort((a, b) => b[1] - a[1]).slice(0, 30).map(([name, count]) => ({ name, count }));
+}
+
+// 行の頭が、選ばれた役名か。attached: 役名と台詞がくっついた台本
+function matchChosen(line, names, attached) {
+  const chars = line.text;
+  for (const name of names) {
+    let i = 0;
+    let n = 0;
+    while (i < chars.length && n < name.length) {
+      if (/[\s　]/.test(chars[i])) { i += 1; continue; }
+      if (chars[i] !== name[n]) break;
+      i += 1;
+      n += 1;
+    }
+    if (n < name.length) continue;
+    const rest = chars.slice(i);
+    const text = rest.replace(/^[\s　：:]+/, '');
+    const separated = !text || rest !== text || /^[「『（(]/.test(rest) || line.lead === name;
+    if (separated || (attached && !/^[はがもをにのとへやで、，・]/.test(rest))) return { speaker: name, text, separated };
+  }
+  return null;
+}
+
+// くっついた行のほうが多ければ、くっついた台本とみなす
+function isAttached(lines, names) {
+  const found = lines.map(line => matchChosen(line, names, true)).filter(Boolean);
+  return found.filter(head => !head.separated).length > found.length * 0.5;
+}
+
+function chooseVerticalLayout(columns, names, body) {
+  const attached = isAttached(columns, names);
+  const heads = columns.map(column => ({ column, head: matchChosen(column, names, attached) })).filter(entry => entry.head);
+  const top = weightedMode(heads.map(({ column }) => [Math.round(column.top / 4) * 4, 1]));
+  const near = heads.filter(({ column }) => Math.abs(column.top - top) <= body * 2.6);
+  const type = near.filter(({ head }) => /^[「『]/.test(head.text)).length >= near.length * 0.5 ? 'bracket' : 'gap';
+  const layout = { type, top, chosen: names, attached };
+  layout.start = median(near.map(({ column, head }) => dialogueStart(column, head, body))) || top;
+  return layout;
+}
+
+function dialogueStart(column, head, body) {
+  for (let i = 1; i < column.segments.length; i += 1) {
+    if (cleanName(joinSegments(column, i)).length >= head.speaker.length) return column.segments[i].start;
+  }
+  return column.top + body * (head.speaker.length + 1);
 }
 
 // 文字の対応表が壊れたPDF（画面では読めるが中身が別の文字）を見分ける。
@@ -143,13 +216,18 @@ function buildColumns(glyphs, body, height) {
     .sort((a, b) => b.x - a.x);
 }
 
-function reconstructVertical(pages) {
+function reconstructVertical(pages, chosen = []) {
   const all = pages.flatMap(page => page.columns);
   const body = weightedMode(pages.map(page => [page.body, page.columns.length])) || 10;
   const pitch = median(pages.flatMap(page => page.columns.slice(1).map((column, i) => page.columns[i].x - column.x)).filter(gap => gap > body)) || body * 1.8;
-  let layout = detectCueLayout(all, body);
+  let layout = chosen.length ? chooseVerticalLayout(all, chosen, body) : detectCueLayout(all, body);
   if (layout.type === 'none' && splitAttachedNames(all, body)) layout = detectCueLayout(all, body);
   layout.bottom = commonBottom(all, body);
+  if (layout.type === 'bracket' && !chosen.length) {
+    layout.names = new Map();
+    all.filter(column => column.top <= layout.top + body * 2.6).map(column => bracketHead(column.text)).filter(Boolean)
+      .forEach(({ speaker }) => layout.names.set(speaker, (layout.names.get(speaker) || 0) + 1));
+  }
   if (layout.type === 'gap') {
     layout.names = countHeadNames(all, layout, body);
     layout.wrap = wrapIndent(pages, layout, body);
@@ -181,7 +259,10 @@ function reconstructVertical(pages) {
         output.push(cue);
         return;
       }
-      if (cue && continues(cue, column, previousColumn, contiguous, layout, body)) cue.text += column.text;
+      if (cue && chosen.length && !cue.text && contiguous) { // 役名だけの行の次から台詞が始まる台本
+        cue.text = column.text;
+        cue.dialogueTop = column.top;
+      } else if (cue && continues(cue, column, previousColumn, contiguous, layout, body)) cue.text += column.text;
       else cue = null;
     });
     // 登場人物紹介のページ（「――説明」が並ぶ）は台詞に含めない
@@ -270,11 +351,17 @@ function bracketHead(text) {
 }
 
 function readHead(column, layout, body) {
+  if (layout.chosen) {
+    const head = matchChosen(column, layout.chosen, layout.attached);
+    const reach = layout.type === 'bracket' && /^[「『]/.test(head?.text || '') ? 9 : 2.6; // 「」付きなら、字下げされた場面でも台詞
+    return head && Math.abs(column.top - layout.top) <= body * reach && { ...head, dialogueTop: dialogueStart(column, head, body) };
+  }
   const colon = column.text.match(/^([^「」『』。、！？!?…：:]{1,14})[：:]\s*(.+)$/);
   if (colon && isPossibleName(cleanName(colon[1])) && layout.type !== 'gap') return { speaker: cleanName(colon[1]), text: colon[2] };
   if (layout.type === 'bracket') {
-    if (column.top > layout.top + body * 2.6) return null;
     const head = bracketHead(column.text);
+    // ページや場面によって台詞ごと字下げされた台本：何度も出てくる役名なら、低い位置から始まっていても台詞
+    if (column.top > layout.top + body * 2.6 && !(head && column.top <= layout.top + body * 9 && layout.names?.get(head.speaker) >= 3)) return null;
     return head && { speaker: head.speaker, text: head.rest };
   }
   if (layout.type !== 'gap' || Math.abs(column.top - layout.top) > body * 0.7) return null;
@@ -382,27 +469,36 @@ function isPossibleName(value) {
 // ---------- 横書きで「」のない台本 ----------
 // 「役名：台詞」、または役名のあとに少しだけすき間のある台本。段落・字下げ・見出しの大きさからト書きと分ける。
 // 当てはまらない台本では '' を返し、行をそのまま渡す。
-function reconstructHorizontalCues(pages) {
+function reconstructHorizontalCues(pages, chosen = []) {
   const body = weightedMode(pages.map(page => [page.body, page.glyphs.length])) || 10;
   const sheets = pages.map(page => horizontalLines(page.glyphs, body)).filter(lines => lines.length);
   const lines = sheets.flat();
-  if (lines.some(line => bracketHead(line.text)) && lines.filter(line => bracketHead(line.text)).length > lines.length * 0.2) return '';
-  if (lines.filter(line => line.text.includes('\t')).length > lines.length * 0.2) return ''; // 表のように列がそろった台本
+  if (!chosen.length && lines.filter(line => bracketHead(line.text)).length > lines.length * 0.2) return '';
+  if (!chosen.length && lines.filter(line => line.text.includes('\t')).length > lines.length * 0.2) return ''; // 表のように列がそろった台本
 
   const colon = countNames(lines.map(line => line.text.match(/^([^：:]{1,12}?)\s*[：:]/)?.[1]));
   const spaced = countNames(lines.map(line => line.lead));
   const style = total(colon) >= total(spaced) ? 'colon' : 'spaced';
-  const names = style === 'colon' ? colon : spaced;
+  const names = chosen.length ? new Map(chosen.map(name => [name, 1])) : style === 'colon' ? colon : spaced;
   // 「フラン電話：」のように、役名に短い注記が付いただけのものは役名に数えない
   for (const [name, count] of [...names]) {
     if ([...names].some(([other, most]) => other !== name && name.startsWith(other) && most >= count * 10 && name[other.length] !== 'の')) names.delete(name);
   }
-  if (names.size < 2 || total(names) < 8 || total(names) < lines.length * 0.15) return '';
+  if (!chosen.length && (names.size < 2 || total(names) < 8 || total(names) < lines.length * 0.15)) return '';
   const known = [...names.keys()].sort((a, b) => b.length - a.length || names.get(b) - names.get(a));
+
+  const attached = chosen.length > 0 && isAttached(lines, known);
+  const chosenHeads = chosen.length ? lines.map(line => matchChosen(line, known, attached)).filter(Boolean) : [];
+  const bracketed = chosenHeads.filter(head => /^[「『]/.test(head.text)).length > chosenHeads.length * 0.5;
+  const labeled = !chosen.length || lines.filter(line => readHorizontalHead(line, known, 'colon', false)).length > chosenHeads.length * 0.5;
+  const headOf = (line, allowRare, apart) => (!labeled ? matchChosen(line, known, attached) : chosen.length ? readHorizontalHead(line, known, 'colon', false) : readHorizontalHead(line, known, style, allowRare, apart));
 
   const right = commonBottom(lines.map(line => ({ bottom: line.end })), body);
   const full = line => line.end >= right - body * 2.6;
   const pitch = median(sheets.flatMap(sheet => sheet.slice(1).filter((line, i) => full(sheet[i])).map(line => line.y - sheet[sheet.indexOf(line) - 1].y))) || body * 1.5;
+  // AIに整えてもらった文書のように、ほぼすべての段落が「役名：台詞」なら、1回しか出ない役名も台詞とみなす
+  const starts = sheets.flatMap(sheet => sheet.filter((line, i) => !(i && full(sheet[i - 1])) && !line.text.startsWith('■') && line.size < body * 1.35));
+  const tidy = style === 'colon' && starts.filter(line => readHorizontalHead(line, known, 'colon', true)).length >= starts.length * 0.9;
   const output = [];
   let cue = null; // いま話している役
   let last = null; // 直前の段落の種類：'cue' か 'direction'
@@ -410,12 +506,12 @@ function reconstructHorizontalCues(pages) {
   let owner = ''; // 「春 ベン」のような見出しに書かれた、独白する役
 
   for (const sheet of sheets) {
-    const margin = median(sheet.filter(line => readHorizontalHead(line, known, style, true)).map(line => line.x)) || median(sheet.map(line => line.x));
+    const margin = median(sheet.filter(line => headOf(line, true)).map(line => line.x)) || median(sheet.map(line => line.x));
     sheet.forEach((line, index) => {
       const before = previous;
       previous = line;
-      if (line.size >= body * 1.35) {
-        output.push({ scene: line.text.replace(/\s+/g, ' ') });
+      if ((line.size >= body * 1.35 || (tidy && line.text.startsWith('■'))) && !(chosen.length && headOf(line, false))) {
+        output.push({ scene: line.text.replace(/^■\s*/, '').replace(/\s+/g, ' ') });
         owner = known.find(name => line.text.endsWith(name)) || '';
         cue = null;
         last = null;
@@ -423,12 +519,20 @@ function reconstructHorizontalCues(pages) {
       }
       const newPage = index === 0;
       const tight = before && (newPage ? full(before) : line.y - before.y <= pitch * 1.45);
-      const head = readHorizontalHead(line, known, style, Boolean(cue) && !(tight && before && full(before)), !tight);
+      const head = headOf(line, (Boolean(cue) || tidy) && !(tight && before && full(before)), !tight);
       if (head) {
         cue = { speaker: head.speaker, text: head.text };
         output.push(cue);
         last = 'cue';
         return;
+      }
+      if (cue && chosen.length && last === 'cue') {
+        if (!cue.text) { cue.text = line.text; return; } // 役名だけの行の次から台詞が始まる台本
+        if (bracketed && /^[「『]/.test(cue.text)) { // 「」で囲む台本は、閉じるまでが台詞
+          if (isOpen(cue.text)) cue.text += line.text;
+          else last = 'direction';
+          return;
+        }
       }
       if (/^[―ー─\-－\s]*(?:終わり|おわり|終|完|幕|了)[―ー─\-－\s]*$/.test(line.text)) { cue = null; owner = ''; last = 'direction'; return; }
       if (tight && last) {
@@ -448,7 +552,8 @@ function reconstructHorizontalCues(pages) {
       last = 'cue';
     });
   }
-  return output.map(entry => (entry.scene ? `■ ${entry.scene}` : `${entry.speaker}：${entry.text.replace(/\t/g, '').trim()}`)).join('\n\n');
+  const finish = text => (chosen.length ? finishText(text, { type: bracketed ? 'bracket' : 'gap' }) : text.replace(/\t/g, '').trim());
+  return output.map(entry => (entry.scene ? `■ ${entry.scene}` : `${entry.speaker}：${finish(entry.text)}`)).join('\n\n');
 }
 
 function horizontalLines(glyphs, body) {

@@ -1,5 +1,5 @@
 import * as pdfjsLib from './vendor/pdf.min.mjs';
-import { reconstructDocument, looksGarbled } from './pdf-layout.mjs';
+import { analyzeDocument, looksGarbled } from './pdf-layout.mjs';
 import { normalizePageRange } from './pdf-range.mjs';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
@@ -23,7 +23,7 @@ export async function getPdfPageCount(file) {
   return pageCount;
 }
 
-export async function extractPdfText(file, onProgress = () => {}, requestedRange = {}) {
+export async function extractPdfText(file, onProgress = () => {}, requestedRange = {}, chosenNames = []) {
   const data = new Uint8Array(await file.arrayBuffer());
   const loadingTask = createLoadingTask(data);
   const pdf = await loadingTask.promise;
@@ -47,7 +47,9 @@ export async function extractPdfText(file, onProgress = () => {}, requestedRange
     page.cleanup();
   }
 
-  const text = reconstructDocument(pages).trim();
+  const { text, sheets, candidates } = analyzeDocument(pages, chosenNames);
+  const lines = sheets.flatMap((sheet, index) => sheet.map(line => ({ page: range.start + index, text: line.text.replace(/\t/g, ' ') })))
+    .filter(line => line.text.length >= 2);
   await pdf.destroy();
-  return { text, garbled: looksGarbled(pages.map(page => page.items.map(item => item.str).join('')).join('')), pages: pageCount, startPage: range.start, endPage: range.end, readPages: range.count };
+  return { text: text.trim(), lines, candidates, garbled: looksGarbled(pages.map(page => page.items.map(item => item.str).join('')).join('')), pages: pageCount, startPage: range.start, endPage: range.end, readPages: range.count };
 }

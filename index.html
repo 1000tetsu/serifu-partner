@@ -87,14 +87,58 @@
           <p id="garbledNote" class="warning-note" hidden>このPDFは、画面では読めても中の文字情報が壊れている可能性があります。台詞に見慣れない記号や抜けがあるときは、元の文書（Wordなど）からPDFを作り直してください。</p>
           <div id="roleFixes" class="role-fixes" hidden></div>
 
+          <details id="checkPanel" class="check-panel" hidden>
+            <summary><span>読み取りの確認</span><b id="checkBadge"></b></summary>
+            <div id="checkBody" class="check-body"></div>
+          </details>
+
+          <details id="namePanel" class="check-panel" hidden>
+            <summary><span>役名を選んで読み直す</span></summary>
+            <div class="check-body">
+              <p>台詞がうまく分かれていないときは、この台本に出てくる役名だけを選んでください。その名前を手がかりに、もう一度読み取ります。</p>
+              <div id="nameChoices" class="name-choices"></div>
+              <div class="name-add">
+                <label class="sr-only" for="nameInput">役名を追加</label>
+                <input id="nameInput" type="text" placeholder="一覧にない役名" maxlength="12" autocomplete="off">
+                <button id="addNameButton" class="secondary-button" type="button">追加</button>
+              </div>
+              <div class="panel-actions">
+                <button id="readNamesButton" class="primary-button" type="button">選んだ役名で読み直す</button>
+                <button id="resetNamesButton" class="secondary-button" type="button">自動の読み取りに戻す</button>
+              </div>
+              <p class="small-note">読み直すと、手で直したところは元に戻ります。</p>
+            </div>
+          </details>
+
           <details id="textReview" class="text-review" hidden>
             <summary>読み取った台本を確認・修正</summary>
             <p>役名と台詞が正しく分かれていない箇所は、<code>役名：セリフ</code> の形に修正できます。<code>■ 場面名</code> と書いた行は場面の区切りになります。</p>
             <label class="sr-only" for="scriptInput">PDFから読み取った台本</label>
             <textarea id="scriptInput" rows="12" spellcheck="false"></textarea>
           </details>
+
+          <details id="aiPanel" class="check-panel">
+            <summary><span>うまく読めないときは、お使いのAIに頼む</span></summary>
+            <div class="check-body">
+              <p>写真やスキャンの台本、特殊な書式の台本は、ChatGPT・Claude・GeminiなどのAIに、役名と台詞だけを抜き出してもらえます。</p>
+              <p class="warning-note">この方法では、台本がAIの会社へ送られます。未公開の台本や、外に出さない約束の台本は、制作側や権利者の許可を取ってから使ってください。</p>
+              <ol>
+                <li>下のボタンで「お願いの文」をコピーする
+                  <div><button id="copyPromptButton" class="secondary-button" type="button">お願いの文をコピー</button></div>
+                  <details class="prompt-preview"><summary>お願いの文を見る</summary><textarea id="promptText" readonly rows="10" aria-label="AIへのお願いの文"></textarea></details>
+                </li>
+                <li>お使いのAIを開き、台本のPDFか写真を付けて、お願いの文を貼り付けて送る</li>
+                <li>AIの答えを全部コピーして、下の欄に貼り付ける。「続きがあります」と出たら、AIに「続けて」と送り、続きも同じ欄の最後に貼り付ける
+                  <label class="sr-only" for="pasteInput">AIの答え</label>
+                  <textarea id="pasteInput" rows="6" spellcheck="false" placeholder="花子：待った？&#10;&#10;太郎：いや、今来たところ。"></textarea>
+                  <div><button id="usePasteButton" class="primary-button" type="button">この内容を台本にする</button></div>
+                </li>
+              </ol>
+              <p class="small-note">長い台本は、10ページくらいずつ頼むと抜けが減ります。AIは台詞を飛ばしたり言い換えたりすることがあるので、稽古の前に元の台本と見比べてください。AIの答えをPDFにして、「PDFを選ぶ」から読み込むこともできます。</p>
+            </div>
+          </details>
           <div class="parse-row">
-            <p>画像として保存されたPDFは、向きを変えても文字を取得できません。OCR済みPDFをご利用ください。</p>
+            <p>写真やスキャンのPDFは、そのままでは文字を読み取れません。上の「お使いのAIに頼む」をお試しください。</p>
             <div id="parseStatus" class="parse-status" aria-live="polite">PDFを待っています</div>
           </div>
         </section>
@@ -229,7 +273,7 @@
       <span class="step-label">HOW TO USE</span>
       <h2>3つの手順で始められます</h2>
       <ol>
-        <li><span>1</span><div><b>PDFの台本を選ぶ</b><p>役名と台詞を自動で読み取ります。台本は端末の外へ送られません。</p></div></li>
+        <li><span>1</span><div><b>PDFの台本を選ぶ</b><p>役名と台詞を自動で読み取ります。台本は端末の外へ送られません。読み取ったあとは「読み取りの確認」で、抜けがないか見てください。</p></div></li>
         <li><span>2</span><div><b>自分の役と、始める場所を選ぶ</b><p>それ以外の役を端末が読みます。場面や、自分の台詞の少し前からも始められます。（ト書き）は読み上げません。</p></div></li>
         <li><span>3</span><div><b>練習方法を選ぶ</b><p>即興は正解と比較、通しは決めた間を待って自動で進行、テストは最後に結果を保存できます。</p></div></li>
       </ol>

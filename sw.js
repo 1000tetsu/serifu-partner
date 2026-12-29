@@ -1,6 +1,6 @@
 // つながっているときは必ず最新版を使い、オフラインのときだけ保存した版を使う。
-const CACHE = 'serifu-partner-1';
-const ASSETS = ['./', './styles.css', './app.js', './parser.mjs', './speech.mjs', './pdf-reader.mjs', './pdf-layout.mjs', './pdf-range.mjs', './pdf-store.mjs', './report.mjs', './transcript.mjs', './vendor/pdf.min.mjs', './vendor/pdf.worker.min.mjs', './manifest.webmanifest', './icon.svg'];
+const CACHE = 'serifu-partner-2';
+const ASSETS = ['./', './styles.css', './app.js', './parser.mjs', './check.mjs', './speech.mjs', './pdf-reader.mjs', './pdf-layout.mjs', './pdf-range.mjs', './pdf-store.mjs', './report.mjs', './transcript.mjs', './vendor/pdf.min.mjs', './vendor/pdf.worker.min.mjs', './manifest.webmanifest', './icon.svg'];
 self.addEventListener('install', event => event.waitUntil(
   caches.open(CACHE).then(cache => cache.addAll(ASSETS.map(url => new Request(url, { cache: 'reload' })))).then(() => self.skipWaiting())
 ));

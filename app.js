@@ -1,4 +1,5 @@
 import { parseScript, countSpeakers, suspiciousSpeakers, renameSpeaker, isRoleLine, similarityScore, diffTexts, splitDirections } from './parser.mjs';
+import { findSkipped, rareSpeakers, longCues, serializeCues, joinToPrevious, insertCue, dissolveSpeaker, cleanPastedScript, AI_PROMPT } from './check.mjs';
 import { extractPdfText, getPdfPageCount } from './pdf-reader.mjs';
 import { normalizePageRange } from './pdf-range.mjs';
 import { savePdf, loadPdf, deletePdf } from './pdf-store.mjs';
@@ -72,6 +73,10 @@ let isGarbled = false;
 let pdf = { name: '', pages: 0, file: null, start: 1, end: 0 };
 let isReadingPdf = false;
 let parseTimer = null;
+let sourceLines = []; // 元のPDFの行（読み取りの確認に使う）
+let nameChoices = []; // 役名の候補 [{ name, count }]
+let chosenNames = []; // 使う人が選んだ役名
+let isPasted = false; // AIの答えを貼り付けて作った台本か
 
 restoreSettings();
 if (!SpeechRecognition) elements.recognitionNote.hidden = false;
@@ -120,6 +125,14 @@ elements.brand.addEventListener('click', event => {
   if (elements.rehearsal.hidden) returnToSetup(); else leaveRehearsal();
 });
 elements.mic.addEventListener('click', restartMic);
+$('#checkPanel').addEventListener('toggle', refreshCheck);
+$('#readNamesButton').addEventListener('click', rereadWithNames);
+$('#resetNamesButton').addEventListener('click', () => { chosenNames = []; readPdf(pdf.start, pdf.end); });
+$('#addNameButton').addEventListener('click', addName);
+$('#nameInput').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) addName(); });
+$('#promptText').value = AI_PROMPT;
+$('#copyPromptButton').addEventListener('click', copyPrompt);
+$('#usePasteButton').addEventListener('click', usePastedScript);
 $('#copyLogButton').addEventListener('click', copyMicLog);
 document.addEventListener('visibilitychange', () => {
   if (elements.rehearsal.hidden) return;
@@ -152,6 +165,7 @@ async function handlePdfFile(file) {
     keptRoles = [];
     voiceOverride = {};
     resumeIndex = 0;
+    [sourceLines, nameChoices, chosenNames, isPasted] = [[], [], [], false];
     elements.role.value = '';
     savePdf(file);
   } catch (error) {
@@ -163,7 +177,7 @@ async function handlePdfFile(file) {
   await readPdf(1, pdf.pages);
 }
 
-async function readPdf(from, to) {
+async function readPdf(from, to, names = chosenNames) {
   if (!pdf.file || isReadingPdf) return;
   const range = normalizePageRange(from, to, pdf.pages);
   setReading(true, `${pdf.name}　${range.start}〜${range.end}ページ`, '準備中');
@@ -171,21 +185,31 @@ async function readPdf(from, to) {
     const result = await extractPdfText(pdf.file, progress => {
       elements.pdfProgressBar.style.width = `${progress.percent}%`;
       elements.pdfProgressValue.textContent = `${progress.page} / ${progress.total}ページ`;
-    }, range);
+    }, range, names);
     isGarbled = result.garbled;
+    if (names.length && !parseScript(result.text).length) throw new Error('NO_NAMES');
     if (result.text.replace(/\s/g, '').length < 12) throw new Error(result.garbled ? 'GARBLED' : 'NO_TEXT');
+    chosenNames = names;
+    isPasted = false;
+    sourceLines = result.lines;
+    nameChoices = result.candidates;
     Object.assign(pdf, { start: result.startPage, end: result.endPage });
     elements.script.value = result.text;
     resumeIndex = 0;
     parseAndRefresh();
     persistSettings();
     if (roles.length < 2) {
-      elements.textReview.open = true;
-      showToast('役名と台詞の区切りを確認してください');
+      $('#namePanel').open = true;
+      showToast('役名をうまく見分けられませんでした。「役名を選んで読み直す」をお試しください');
     } else showToast(`${cues.length}行の台詞を読み取りました。役を選んでください`);
   } catch (error) {
-    elements.script.value = '';
-    parseAndRefresh();
+    if (error?.message !== 'NO_NAMES') { // 役名が見つからないだけなら、今の読み取り結果を残す
+      elements.script.value = '';
+      [sourceLines, nameChoices] = [[], []];
+      parseAndRefresh();
+      persistSettings();
+      if (['NO_TEXT', 'GARBLED'].includes(error?.message)) $('#aiPanel').open = true;
+    }
     reportPdfError(error);
   } finally {
     setReading(false);
@@ -199,12 +223,15 @@ function reportPdfError(error) {
     PasswordException: 'パスワードを解除したPDFをお使いください',
     NOT_PDF: 'PDFではないファイルです。PDFの台本を選んでください',
     NOT_LOADED: 'ファイルを取り込めませんでした。一度スマホの中に保存してから選んでください',
-    NO_TEXT: '画像だけのPDFのため、文字を取得できません（文字認識〔OCR〕済みのPDFが必要です）',
-    GARBLED: 'PDFの中の文字情報が壊れていて読み取れません。元の文書からPDFを作り直してください'
+    NO_NAMES: '選んだ役名の台詞が見つかりませんでした。台本に書かれているとおりの役名を選んでください',
+    NO_TEXT: '写真やスキャンのPDFのため、文字を取得できません。「お使いのAIに頼む」をお試しください',
+    GARBLED: 'PDFの中の文字情報が壊れていて読み取れません。「お使いのAIに頼む」をお試しください'
   };
   const message = messages[error?.name] || messages[error?.message] || 'PDFを読み取れませんでした';
-  elements.parseStatus.textContent = message;
-  elements.parseStatus.classList.remove('ready');
+  if (error?.message !== 'NO_NAMES') {
+    elements.parseStatus.textContent = message;
+    elements.parseStatus.classList.remove('ready');
+  }
   showToast(message);
 }
 
@@ -226,7 +253,9 @@ function clearPdf() {
   keptRoles = [];
   voiceOverride = {};
   resumeIndex = 0;
+  [sourceLines, nameChoices, chosenNames, isPasted] = [[], [], [], false];
   elements.script.value = '';
+  ['#checkPanel', '#namePanel', '#aiPanel'].forEach(id => { $(id).open = false; });
   elements.textReview.open = false;
   deletePdf();
   parseAndRefresh();
@@ -241,13 +270,15 @@ function syncPdfUI() {
   elements.pdfRangeCard.hidden = !hasFile || !pdf.file || pdf.pages < 2;
   elements.textReview.hidden = !hasText;
   elements.garbled.hidden = !(hasText && isGarbled);
+  $('#checkPanel').hidden = !cues.length;
+  $('#namePanel').hidden = !hasText || !pdf.file || (isPasted && !sourceLines.length);
   if (!hasFile) return;
   elements.pdfFileName.textContent = pdf.name;
   elements.pdfPageStart.max = elements.pdfPageEnd.max = String(pdf.pages || 1);
   elements.pdfPageStart.value = String(pdf.start);
   elements.pdfPageEnd.value = String(pdf.end || pdf.pages);
   elements.pdfRangeDescription.textContent = `全${pdf.pages}ページ。必要なページだけに絞って読み直せます。`;
-  elements.pdfFileMeta.textContent = hasText ? `${pdf.start}〜${pdf.end}ページを読取済み・全${pdf.pages}ページ` : `全${pdf.pages}ページ`;
+  elements.pdfFileMeta.textContent = isPasted && hasText ? 'AIの答えから作った台本' : hasText ? `${pdf.start}〜${pdf.end}ページを読取済み・全${pdf.pages}ページ` : `全${pdf.pages}ページ`;
 }
 
 // ---------- 台本と設定 ----------
@@ -265,6 +296,8 @@ function parseAndRefresh(preferredRole = elements.role.value) {
   elements.parseStatus.classList.toggle('ready', roles.length > 0);
   syncPdfUI();
   refreshRoleFixes();
+  refreshCheck();
+  refreshNameChoices();
   refreshStartOptions();
   refreshVoices();
 }
@@ -292,6 +325,204 @@ function refreshRoleFixes() {
     row.append(makeButton('このまま', () => { keptRoles.push(item.name); refreshRoleFixes(); persistSettings(); }));
     elements.roleFixes.append(row);
   }
+}
+
+// 読み取りの確認：台詞に入れなかった行、1〜2回しか出ない役名、とても長い台詞
+function refreshCheck() {
+  if (!cues.length) return;
+  const skipped = findSkipped(sourceLines, cues);
+  const likely = skipped.filter(item => item.likely);
+  const others = skipped.filter(item => !item.likely);
+  const fixing = suspiciousSpeakers(roles).map(item => item.name); // 誤字の欄に出ている役名は、ここでは繰り返さない
+  const rare = rareSpeakers(roles, [...keptRoles, ...fixing]);
+  const long = longCues(cues);
+  const badge = $('#checkBadge');
+  const attention = likely.length + rare.length;
+  badge.textContent = !sourceLines.length ? '' : attention ? `確かめたいところ ${attention}件` : '気になるところはありません';
+  badge.classList.toggle('attention', attention > 0);
+  const body = $('#checkBody');
+  body.replaceChildren();
+  if (!$('#checkPanel').open) return; // 開いたときに中身を作る
+
+  if (!sourceLines.length) {
+    body.append(makeText('p', !isPasted ? 'この台本は前の版で読み取ったものです。「この範囲を読み取る」を押すと、抜けた行を調べられます。' : '元のPDFがないため、抜けた行は調べられません。元の台本と見比べてください。'));
+  } else {
+    body.append(makeText('p', '元のPDFと見比べた結果です。すべての間違いを見つけられるわけではないので、大事な場面は台本でも確かめてください。'));
+    body.append(makeText('h3', `台詞かもしれない行（${likely.length}）`));
+    body.append(likely.length ? makeSkippedList(likely) : makeText('p', '見つかりませんでした。'));
+    if (others.length) {
+      const fold = document.createElement('details');
+      fold.append(makeText('summary', `ト書きなどとして外した行を見る（${others.length}）`));
+      fold.addEventListener('toggle', () => { if (fold.open && fold.children.length === 1) fold.append(makeSkippedList(others)); });
+      body.append(fold);
+    }
+  }
+  if (rare.length) {
+    body.append(makeText('h3', `1〜2回しか出ない役名（${rare.length}）`));
+    body.append(makeList(rare.map(makeRareItem)));
+  }
+  if (long.length) {
+    body.append(makeText('h3', `とても長い台詞（${long.length}）`));
+    body.append(makeText('p', 'ほかの人の台詞やト書きが混ざっていないか、確かめてください。'));
+    body.append(makeList(long.map(cue => {
+      const item = makeCheckItem(`${cue.index + 1}行目・${cue.speaker}・${cue.text.length}字`, '');
+      const fold = document.createElement('details');
+      fold.append(makeText('summary', shorten(cue.text, 30)), makeText('p', cue.text));
+      item.append(fold);
+      return item;
+    })));
+  }
+}
+
+function makeSkippedList(items) {
+  const list = makeList(items.slice(0, 100).map(makeSkippedItem));
+  if (items.length > 100) {
+    list.append(makeButton(`残り${items.length - 100}件を見る`, event => {
+      event.target.remove();
+      list.append(...items.slice(100).map(makeSkippedItem));
+    }));
+  }
+  return list;
+}
+
+function makeSkippedItem(item) {
+  const before = cues[item.after];
+  const place = before ? `${item.page}ページ・${before.speaker}「…${before.text.slice(-12)}」のあと` : `${item.page}ページ・最初の台詞より前`;
+  const row = makeCheckItem(place, item.text);
+  row.classList.toggle('likely', item.likely);
+  const actions = document.createElement('div');
+  actions.className = 'check-actions';
+  if (item.speaker) actions.append(makeButton(`${item.speaker}の台詞にする`, () => applyCues(insertCue(cues, item, item.speaker, item.line))));
+  if (before) actions.append(makeButton(`前の${before.speaker}の台詞につなげる`, () => applyCues(joinToPrevious(cues, item))));
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', 'この行を誰の台詞にするか');
+  select.append(new Option('ほかの役の台詞にする…', ''));
+  roles.forEach(role => select.append(new Option(role.name, role.name)));
+  select.addEventListener('change', () => { if (select.value) applyCues(insertCue(cues, item, select.value)); });
+  actions.append(select);
+  row.append(actions);
+  return row;
+}
+
+function makeRareItem(role) {
+  const sample = cues.find(cue => cue.speaker === role.name)?.text || '';
+  const row = makeCheckItem(`${role.count}行`, `${role.name}「${shorten(sample, 40)}」`);
+  const actions = document.createElement('div');
+  actions.className = 'check-actions';
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', `${role.name}をどの役にまとめるか`);
+  select.append(new Option('ほかの役にまとめる…', ''));
+  roles.filter(other => other.name !== role.name).forEach(other => select.append(new Option(other.name, other.name)));
+  select.addEventListener('change', () => {
+    if (select.value) applyCues(cues.map(cue => (cue.speaker === role.name ? { ...cue, speaker: select.value } : cue)));
+  });
+  actions.append(
+    makeButton('このまま', () => { keptRoles.push(role.name); refreshCheck(); persistSettings(); }),
+    select,
+    makeButton('役名ではない（前の台詞につなげる）', () => applyCues(dissolveSpeaker(cues, role.name)))
+  );
+  row.append(actions);
+  return row;
+}
+
+function applyCues(next) {
+  elements.script.value = serializeCues(next);
+  resumeIndex = 0;
+  parseAndRefresh();
+  persistSettings();
+  showToast('台本を直しました');
+}
+
+function makeText(tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+
+function makeList(items) {
+  const list = document.createElement('div');
+  list.className = 'check-list';
+  list.append(...items);
+  return list;
+}
+
+function makeCheckItem(note, text) {
+  const item = document.createElement('div');
+  item.className = 'check-item';
+  item.append(makeText('small', note));
+  if (text) item.append(makeText('p', text));
+  return item;
+}
+
+// ---------- 役名を選んで読み直す ----------
+
+function refreshNameChoices() {
+  const box = $('#nameChoices');
+  const selected = chosenNames.length ? chosenNames : roles.filter(role => role.count >= 3 || roles.length <= 4).map(role => role.name);
+  const names = [...new Set([...chosenNames, ...roles.map(role => role.name), ...nameChoices.map(item => item.name)])].slice(0, 50);
+  box.replaceChildren(...names.map(name => makeNameChoice(name, selected.includes(name))));
+  $('#resetNamesButton').hidden = !chosenNames.length;
+}
+
+function makeNameChoice(name, checked) {
+  const label = document.createElement('label');
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.value = name;
+  input.checked = checked;
+  label.append(input, name);
+  return label;
+}
+
+function addName() {
+  const name = $('#nameInput').value.replace(/[\s　：:]/g, '');
+  if (!name) return;
+  const existing = [...document.querySelectorAll('#nameChoices input')].find(input => input.value === name);
+  if (existing) existing.checked = true;
+  else $('#nameChoices').prepend(makeNameChoice(name, true));
+  $('#nameInput').value = '';
+}
+
+function rereadWithNames() {
+  addName();
+  const names = [...document.querySelectorAll('#nameChoices input:checked')].map(input => input.value);
+  if (!names.length) return showToast('役名を1つ以上選んでください');
+  readPdf(pdf.start, pdf.end, names);
+}
+
+// ---------- AIに頼む ----------
+
+async function copyPrompt(event) {
+  const button = event.currentTarget;
+  let copied = false;
+  try { await navigator.clipboard.writeText(AI_PROMPT); copied = true; } catch { /* 下で手動コピーを案内する */ }
+  if (!copied) {
+    document.querySelector('.prompt-preview').open = true;
+    $('#promptText').focus();
+    $('#promptText').select();
+    try { copied = document.execCommand('copy'); } catch { /* 手動でコピーしてもらう */ }
+  }
+  button.textContent = copied ? 'コピーしました' : '下の文を長押ししてコピーしてください';
+  setTimeout(() => { button.textContent = 'お願いの文をコピー'; }, 4000);
+}
+
+function usePastedScript() {
+  if (isReadingPdf) return;
+  const text = cleanPastedScript($('#pasteInput').value).split('\n').filter(row => !/^[（(]?続きがあります[）)]?。?$/.test(row.trim())).join('\n');
+  const found = parseScript(text);
+  if (found.length < 2 || countSpeakers(found).length < 2) return showToast('「役名：台詞」の形の行が見つかりません。AIの答えをそのまま貼り付けてください');
+  if (!pdf.name) pdf = { name: '貼り付けた台本', pages: 0, file: null, start: 1, end: 0 };
+  elements.script.value = text;
+  isGarbled = false;
+  isPasted = true;
+  keptRoles = [];
+  chosenNames = [];
+  resumeIndex = 0;
+  $('#pasteInput').value = '';
+  $('#aiPanel').open = false;
+  parseAndRefresh();
+  persistSettings();
+  showToast(`${cues.length}行の台詞を台本にしました。役を選んでください`);
 }
 
 function makeButton(label, onClick) {
@@ -833,11 +1064,14 @@ function shorten(text, length) { return text.length > length ? `${text.slice(0, 
 function persistSettings() {
   const data = {
     script: elements.script.value, pdfName: pdf.name, pdfPages: pdf.pages, pdfStart: pdf.start, pdfEnd: pdf.end,
-    isGarbled, keptRoles, voiceOverride, resumeIndex,
+    isGarbled, keptRoles, sourceLines, nameChoices, chosenNames, isPasted, voiceOverride, resumeIndex,
     role: elements.role.value, mode: checkedValue('mode'), pause: elements.pause.value, sceneOnly: elements.sceneOnly.checked,
     voice: elements.voice.value, varyVoices: elements.varyVoices.checked, rate: elements.rate.value
   };
-  try { localStorage.setItem(storageKey, JSON.stringify(data)); } catch { /* 保存できない環境 */ }
+  try { localStorage.setItem(storageKey, JSON.stringify(data)); } catch {
+    // 容量が足りないときは、確認用の行をあきらめて台本だけでも残す
+    try { localStorage.setItem(storageKey, JSON.stringify({ ...data, sourceLines: [] })); } catch { /* 保存できない環境 */ }
+  }
 }
 
 function restoreSettings() {
@@ -848,6 +1082,10 @@ function restoreSettings() {
     elements.script.value = pdf.name ? data.script || '' : '';
     isGarbled = Boolean(data.isGarbled);
     keptRoles = data.keptRoles || [];
+    sourceLines = data.sourceLines || [];
+    nameChoices = data.nameChoices || [];
+    chosenNames = data.chosenNames || [];
+    isPasted = Boolean(data.isPasted);
     voiceOverride = data.voiceOverride || {};
     resumeIndex = Number(data.resumeIndex) || 0;
     const saved = document.querySelector(`input[name="mode"][value="${['improv', 'run', 'test'].includes(data.mode) ? data.mode : 'improv'}"]`);
