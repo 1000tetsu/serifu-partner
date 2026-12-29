@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#17130f">
+  <meta name="description" content="PDF台本を読み込むだけで、端末の音声機能が相手役になる、俳優のためのセリフ練習アプリ。">
+  <meta name="robots" content="noindex">
+  <title>セリフパートナー β</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="ambient ambient-one" aria-hidden="true"></div>
+  <div class="ambient ambient-two" aria-hidden="true"></div>
+
+  <header class="site-header">
+    <a class="brand" href="#" id="brandLink" aria-label="セリフパートナー ホーム">
+      <span class="brand-mark" aria-hidden="true"><span></span></span>
+      <span><strong>セリフパートナー</strong><small>BETA</small></span>
+    </a>
+    <button class="quiet-button" id="helpButton" type="button" aria-haspopup="dialog">使い方</button>
+  </header>
+
+  <main>
+    <section id="setupScreen" class="screen setup-screen">
+      <div class="hero">
+        <p class="eyebrow"><span></span> A PRIVATE REHEARSAL ROOM</p>
+        <h1>相手がいると、<br><em>台詞は生き始める。</em></h1>
+        <p class="hero-copy">PDFの台本を読み込んで、自分の役を選ぶだけ。相手役の台詞を端末が読み、あなたの番を待ちます。</p>
+        <div class="privacy-note"><span aria-hidden="true">●</span><p>台本（PDF）はこの端末の中だけで処理し、外部へ送りません。<br>音声認識を使うときは、あなたの声がブラウザの提供元（Google・Appleなど）へ送られることがあります。</p></div>
+      </div>
+
+      <div class="setup-layout">
+        <section class="panel script-panel" aria-labelledby="scriptHeading">
+          <div class="panel-heading">
+            <div>
+              <span class="step-label">SCRIPT</span>
+              <h2 id="scriptHeading">PDF台本を読み込む</h2>
+            </div>
+          </div>
+
+          <div id="uploadZone" class="upload-zone">
+            <input id="pdfInput" class="sr-only" type="file" accept="application/pdf,.pdf">
+            <div class="pdf-mark" aria-hidden="true"><span>PDF</span></div>
+            <div class="upload-copy">
+              <h3>PDFをここに置く</h3>
+              <p>または、端末からファイルを選んでください</p>
+            </div>
+            <button id="choosePdfButton" class="secondary-button choose-file-button" type="button">PDFを選ぶ</button>
+            <p class="upload-limit">文字情報を含むPDF・50MBまで</p>
+          </div>
+
+          <div id="pdfProgress" class="pdf-progress" hidden aria-live="polite">
+            <div class="pdf-progress-copy"><span id="pdfProgressLabel">PDFを読み取っています</span><span id="pdfProgressValue">0%</span></div>
+            <div class="pdf-progress-track"><span id="pdfProgressBar"></span></div>
+          </div>
+
+          <div id="pdfRangeCard" class="pdf-range-card" hidden>
+            <div class="pdf-range-copy">
+              <b id="pdfRangeTitle">読み取るページを選ぶ</b>
+              <span id="pdfRangeDescription">必要なページだけに絞って読み直せます。</span>
+            </div>
+            <div class="pdf-range-controls">
+              <label>開始ページ<input id="pdfPageStart" type="number" min="1" inputmode="numeric" value="1"></label>
+              <span aria-hidden="true">〜</span>
+              <label>終了ページ<input id="pdfPageEnd" type="number" min="1" inputmode="numeric" value="1"></label>
+              <button id="readPdfRangeButton" class="secondary-button" type="button">この範囲を読み取る</button>
+            </div>
+          </div>
+
+          <div id="pdfFileCard" class="pdf-file-card" hidden>
+            <div class="pdf-file-icon" aria-hidden="true">PDF</div>
+            <div class="pdf-file-copy"><b id="pdfFileName"></b><span id="pdfFileMeta"></span></div>
+            <button id="removePdfButton" class="remove-file-button" type="button">削除</button>
+          </div>
+
+          <p id="garbledNote" class="warning-note" hidden>このPDFは、画面では読めても中の文字情報が壊れている可能性があります。台詞に見慣れない記号や抜けがあるときは、元の文書（Wordなど）からPDFを作り直してください。</p>
+          <div id="roleFixes" class="role-fixes" hidden></div>
+
+          <details id="textReview" class="text-review" hidden>
+            <summary>読み取った台本を確認・修正</summary>
+            <p>役名と台詞が正しく分かれていない箇所は、<code>役名：セリフ</code> の形に修正できます。<code>■ 場面名</code> と書いた行は場面の区切りになります。</p>
+            <label class="sr-only" for="scriptInput">PDFから読み取った台本</label>
+            <textarea id="scriptInput" rows="12" spellcheck="false"></textarea>
+          </details>
+          <div class="parse-row">
+            <p>画像として保存されたPDFは、向きを変えても文字を取得できません。OCR済みPDFをご利用ください。</p>
+            <div id="parseStatus" class="parse-status" aria-live="polite">PDFを待っています</div>
+          </div>
+        </section>
+
+        <section class="panel settings-panel" aria-labelledby="settingsHeading">
+          <div class="panel-heading">
+            <div>
+              <span class="step-label">CAST &amp; MODE</span>
+              <h2 id="settingsHeading">稽古を整える</h2>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="roleSelect">あなたの役</label>
+            <div class="select-wrap">
+              <select id="roleSelect" disabled><option value="">先にPDF台本を読み込んでください</option></select>
+            </div>
+          </div>
+
+          <div class="field-group">
+            <label for="startSelect">どこから始めるか</label>
+            <div class="select-wrap">
+              <select id="startSelect" disabled><option value="0">台本のはじめから</option></select>
+            </div>
+            <label id="sceneOnlyRow" class="check-row" hidden><input id="sceneOnly" type="checkbox" checked> この場面だけを稽古する</label>
+          </div>
+
+          <fieldset class="field-group">
+            <legend>練習モード</legend>
+            <div class="segmented" id="modeChoices">
+              <label><input type="radio" name="mode" value="improv" checked><span><b>即興</b><small>文字起こしと正解を比較</small></span></label>
+              <label><input type="radio" name="mode" value="run"><span><b>通し</b><small>場面を止めずに進行</small></span></label>
+              <label><input type="radio" name="mode" value="test"><span><b>テスト</b><small>最後に結果を保存</small></span></label>
+            </div>
+            <p id="recognitionNote" class="compatibility-note" hidden>このブラウザでは音声認識が使えないため、文字起こしと自動進行は利用できません。ボタンで進められます。</p>
+            <div id="pauseRow" class="pause-row" hidden>
+              <label for="pauseSelect">間の長さ<small>声が途切れてから、次へ進むまで</small></label>
+              <div class="select-wrap"><select id="pauseSelect">
+                <option value="1">1秒</option><option value="2" selected>2秒</option><option value="3">3秒</option><option value="5">5秒</option><option value="8">8秒</option>
+              </select></div>
+            </div>
+          </fieldset>
+
+          <details class="voice-details">
+            <summary>相手役の声を調整</summary>
+            <div class="voice-settings">
+              <div class="field-group compact">
+                <label for="voiceSelect">基本の声</label>
+                <div class="select-wrap"><select id="voiceSelect"><option value="">端末の標準音声</option></select></div>
+              </div>
+              <div class="field-group compact">
+                <div class="range-label"><label for="rateInput">話す速さ</label><output id="rateOutput">1.0×</output></div>
+                <input id="rateInput" type="range" min="0.7" max="2" step="0.1" value="1">
+              </div>
+              <label class="check-row"><input id="varyVoices" type="checkbox" checked> 役ごとに声を変える</label>
+              <div id="roleVoices" class="role-voices"></div>
+            </div>
+          </details>
+
+          <button id="startButton" class="primary-button" type="button" disabled>
+            <span class="play-symbol" aria-hidden="true"></span> 稽古をはじめる
+          </button>
+        </section>
+      </div>
+    </section>
+
+    <section id="rehearsalScreen" class="screen rehearsal-screen" hidden aria-label="稽古画面">
+      <div class="rehearsal-topbar">
+        <button id="exitButton" class="icon-text-button" type="button"><span aria-hidden="true">×</span> 終了</button>
+        <div class="progress-wrap">
+          <div class="progress-copy"><span id="progressLabel">1 / 1</span><span id="modeLabel">即興モード</span></div>
+          <div class="progress-track"><span id="progressBar"></span></div>
+        </div>
+        <button id="soundToggle" class="round-button" type="button" aria-label="音声を停止">♪</button>
+      </div>
+
+      <div class="stage-shell">
+        <div class="stage-light" aria-hidden="true"></div>
+        <div class="previous-line" id="previousLine" aria-live="off"></div>
+        <article class="cue-card" id="cueCard">
+          <div class="cue-meta">
+            <span id="turnBadge" class="turn-badge">あなたの番</span>
+            <span id="listeningState" class="listening-state"></span>
+          </div>
+          <p id="speakerName" class="speaker-name"></p>
+          <p id="listeningPrompt" class="listening-prompt" hidden>台詞をどうぞ</p>
+          <p id="cueText" class="cue-text" aria-live="polite"></p>
+          <p id="directionHint" class="direction-hint" hidden></p>
+        </article>
+
+        <section id="comparisonPanel" class="comparison-panel" hidden aria-live="polite">
+          <div class="comparison-heading"><b>台本と比べる</b><span id="matchScore" class="match-score"></span></div>
+          <div class="comparison-grid">
+            <div><span>聞き取った台詞</span><p id="comparisonHeard"></p></div>
+            <div><span>台本の正解</span><p id="comparisonExpected"></p></div>
+          </div>
+          <p class="comparison-legend"><mark class="miss">抜けた・違った言葉</mark><mark class="extra">台本にない言葉</mark><span>「一体」と「いったい」のような漢字とかなの違いも、違いとして出ることがあります。</span></p>
+        </section>
+
+        <div id="practiceNotice" class="practice-notice" aria-live="polite"></div>
+
+        <div class="rehearsal-actions">
+          <button id="backButton" class="secondary-button small" type="button">ひとつ戻る</button>
+          <button id="answerButton" class="secondary-button" type="button" hidden>正解を見る</button>
+          <button id="replayButton" class="secondary-button" type="button">相手役をもう一度</button>
+          <button id="nextButton" class="primary-button next-button" type="button">次へ</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="finishScreen" class="screen finish-screen" hidden>
+      <div class="finish-card">
+        <div class="finish-mark" aria-hidden="true">✓</div>
+        <p class="eyebrow"><span></span> SCENE COMPLETE</p>
+        <h2>最後まで、<br>場面を生きました。</h2>
+        <p id="finishSummary"></p>
+        <div class="finish-actions">
+          <button id="downloadTestButton" class="primary-button" type="button" hidden>テスト結果をダウンロード</button>
+          <button id="restartButton" class="primary-button" type="button">同じ台本でもう一度</button>
+          <button id="editButton" class="secondary-button" type="button">台本・設定に戻る</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer"><span>セリフパートナー β</span><span>俳優の稽古を、もっと自由に。</span></footer>
+
+  <dialog id="helpDialog" class="help-dialog">
+    <form method="dialog">
+      <button class="dialog-close" aria-label="閉じる">×</button>
+      <span class="step-label">HOW TO USE</span>
+      <h2>3つの手順で始められます</h2>
+      <ol>
+        <li><span>1</span><div><b>PDFの台本を選ぶ</b><p>役名と台詞を自動で読み取ります。台本は端末の外へ送られません。</p></div></li>
+        <li><span>2</span><div><b>自分の役と、始める場所を選ぶ</b><p>それ以外の役を端末が読みます。場面や、自分の台詞の少し前からも始められます。（ト書き）は読み上げません。</p></div></li>
+        <li><span>3</span><div><b>練習方法を選ぶ</b><p>即興は正解と比較、通しは決めた間を待って自動で進行、テストは最後に結果を保存できます。</p></div></li>
+      </ol>
+      <p class="dialog-tip">iPhoneではSafari、AndroidではChromeの最新版をおすすめします。音声認識が使えない端末でも手動進行で練習できます。</p>
+      <button class="primary-button" value="close">わかりました</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

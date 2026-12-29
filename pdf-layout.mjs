@@ -1,0 +1,343 @@
+// PDFの文字（位置つき）を「役名：台詞」の形に組み立てる。
+// pages: [{ items, styles, viewTransform }]  座標は表示の向きに直してから使う（y は下向き）。
+
+const SCENE_ROW = /^(?:[○◯●■□◆◇★☆#＃]|第?[一二三四五六七八九十百\d０-９]+\s*(?:幕|場|景|話)(?!所|面|合|人|色|し|す|を|に|が|は|の)|プロローグ|エピローグ|シーン|SCENE|Scene)/;
+const OPEN = /[「『]/g;
+const CLOSE = /[」』]/g;
+
+export function reconstructDocument(pageInputs) {
+  const pages = pageInputs.map(preparePage);
+  const verticalPages = pages.filter(page => page.vertical);
+  // 本文が縦書きの台本では、横書きの表紙・奥付は台詞ではないので読まない。
+  if (verticalPages.length >= Math.max(1, pages.length * 0.4)) return reconstructVertical(verticalPages);
+  return pages.map(page => reconstructHorizontal(page.glyphs)).filter(Boolean).join('\n');
+}
+
+// 文字の対応表が壊れたPDF（画面では読めるが中身が別の文字）を見分ける。
+export function looksGarbled(text = '') {
+  const chars = Array.from(text.replace(/\s/g, ''));
+  if (chars.length < 80) return false;
+  const body = chars.join('');
+  const broken = (body.match(/[\uFFFD\uE000-\uF8FF]/g) || []).length;
+  const kana = (body.match(/[ぁ-んァ-ヶ]/g) || []).length;
+  const japanese = (body.match(/[ぁ-んァ-ヶ一-龠]/g) || []).length;
+  // 日本語の文字に直接はさまれた英字・記号（例:「言Oて」）
+  const wedged = (body.match(/(?<=[ぁ-んァ-ヶ一-龠])[A-Za-zÀ-ÿ¬=*+(ᇫ-ᇿ](?=[ぁ-んァ-ヶ一-龠])/g) || []).length;
+  return broken / chars.length > 0.01 || wedged / chars.length > 0.012
+    || (japanese > 40 && kana / japanese < 0.12) || japanese / chars.length < 0.3;
+}
+
+function preparePage({ items, styles = {}, viewTransform = [1, 0, 0, -1, 0, 0], height = Infinity }) {
+  const raw = [];
+  for (const item of items) {
+    if (!item?.str?.trim()) continue;
+    const t = multiply(viewTransform, item.transform);
+    const size = Math.max(Math.hypot(t[0], t[1]), Math.hypot(t[2], t[3])) || 10;
+    const text = normalizeGlyphs(item.str);
+    const length = Array.from(text.trim()).length;
+    if (styles[item.fontName]?.vertical) {
+      raw.push({ text, length, size, kind: 'run', cx: t[4], top: t[5], extent: Math.abs(item.height) || size * length });
+    } else if (Math.abs(t[1]) > Math.abs(t[0])) {
+      raw.push({ text, length, size, kind: 'run', cx: t[4] + size * 0.38, top: t[5], extent: Math.abs(item.width) || size * length });
+    } else {
+      raw.push({ text, length, size, kind: 'upright', cx: t[4] + Math.min(item.width || size, size) / 2, x: t[4], top: t[5] - size * 0.88, y: t[5], width: item.width || size * length, extent: size });
+    }
+  }
+  const body = weightedMode(raw.map(glyph => [Math.round(glyph.size * 2) / 2, glyph.length])) || 10;
+  // ふりがな（本文より明らかに小さい文字）を除く
+  const glyphs = raw.filter(glyph => glyph.size >= body * 0.7);
+  const vertical = isVerticalLayout(glyphs, body);
+  return { glyphs, body, vertical, columns: vertical ? buildColumns(glyphs, body, height) : [] };
+}
+
+// 縦書き用の異体字・部首文字を普通の文字に戻す
+function normalizeGlyphs(value) {
+  return value
+    .replace(/[\u2E80-\u2FDF\uFE10-\uFE19\uFE30-\uFE4F]/g, char => char.normalize('NFKC'))
+    .replace(/[\u48CD-\u4985]/g, char => LEGACY_VERTICAL[char] || char);
+}
+
+const LEGACY_VERTICAL = (() => {
+  const map = { '\u48CD': '、', '\u48CE': '。', '\u48D3': '「', '\u48D4': '」', '\u48D5': '『', '\u48D6': '』', '\u4900': 'ー', '\u4985': '〜', '\u48D7': '【', '\u48D8': '】', '\u4979': '（', '\u497A': '）' };
+  Array.from('ぁぃぅぇぉっゃゅょゎ').forEach((char, i) => { map[String.fromCharCode(0x48E7 + i)] = char; });
+  Array.from('ァィゥェォッャュョヮヵ').forEach((char, i) => { map[String.fromCharCode(0x48F4 + i)] = char; });
+  return map;
+})();
+
+function isVerticalLayout(glyphs, body) {
+  let vertical = 0;
+  let horizontal = 0;
+  const singles = [];
+  for (const glyph of glyphs) {
+    if (glyph.kind === 'run') vertical += glyph.length;
+    else if (glyph.length >= 3) horizontal += glyph.length;
+    else singles.push(glyph);
+  }
+  const buckets = new Map();
+  const key = (x, y) => `${Math.round(x / body)}:${Math.round(y / body)}`;
+  singles.forEach(glyph => {
+    const k = key(glyph.cx, glyph.top);
+    if (!buckets.has(k)) buckets.set(k, []);
+    buckets.get(k).push(glyph);
+  });
+  const near = (x, y, self) => {
+    for (let dx = -1; dx <= 1; dx += 1) for (let dy = -1; dy <= 1; dy += 1) {
+      const found = buckets.get(`${Math.round(x / body) + dx}:${Math.round(y / body) + dy}`);
+      if (found?.some(other => other !== self && Math.abs(other.cx - x) < body * 0.3 && Math.abs(other.top - y) < body * 0.3)) return true;
+    }
+    return false;
+  };
+  for (const glyph of singles) {
+    const below = [1, 1.17, 1.34].some(step => near(glyph.cx, glyph.top + body * step, glyph));
+    const right = near(glyph.cx + body * glyph.length, glyph.top, glyph);
+    if (below && !right) vertical += 1;
+    else if (right && !below) horizontal += 1;
+  }
+  return vertical >= 6 && vertical > horizontal;
+}
+
+function buildColumns(glyphs, body, height) {
+  // 横に並んだ3文字以上（ページ番号・柱）は縦書きの本文ではない
+  const usable = glyphs.filter(glyph => glyph.kind === 'run' || glyph.length <= 2);
+  const groups = [];
+  for (const glyph of [...usable].sort((a, b) => a.cx - b.cx)) {
+    const group = groups[groups.length - 1];
+    if (group && Math.abs(group.cx - glyph.cx) <= body * 0.3) {
+      group.items.push(glyph);
+      group.weight += glyph.length;
+      group.cx += (glyph.cx - group.cx) / group.items.length;
+    } else groups.push({ cx: glyph.cx, items: [glyph], weight: glyph.length });
+  }
+  // 少しずれて置かれた句読点・長音を、となりの本来の列へ戻す
+  const main = [];
+  for (const group of [...groups].sort((a, b) => b.weight - a.weight)) {
+    const host = main.filter(other => Math.abs(other.cx - group.cx) < body * 0.95)
+      .sort((a, b) => Math.abs(a.cx - group.cx) - Math.abs(b.cx - group.cx))[0];
+    if (!host) { main.push(group); continue; }
+    for (const glyph of group.items) {
+      const mark = /^[。、．，]+$/.test(glyph.text.trim()) && glyph.kind === 'upright';
+      host.items.push(mark ? { ...glyph, top: glyph.top + glyph.size * 0.6 } : glyph);
+    }
+  }
+
+  return main.map(group => {
+    const sorted = group.items.sort((a, b) => a.top - b.top);
+    const segments = [];
+    let end = null;
+    for (const glyph of sorted) {
+      const lead = glyph.text.length - glyph.text.trimStart().length;
+      const start = glyph.top + (glyph.kind === 'run' && lead ? (glyph.extent * lead) / glyph.text.length : 0);
+      const text = glyph.text.trim().replace(/\s+/g, '　');
+      if (end === null || start - end > body * 0.55) segments.push({ start, text });
+      else segments[segments.length - 1].text += text;
+      end = Math.max(end ?? -Infinity, glyph.top + glyph.extent);
+    }
+    // ページの端にあるページ番号が、同じ位置の台詞に混ざるのを防ぐ
+    const edge = segment => /^\d{1,3}$/.test(segment.text) && (segment.start > height * 0.88 || segment.start < height * 0.08);
+    if (segments.length > 1 && edge(segments[segments.length - 1])) segments.pop();
+    if (segments.length > 1 && edge(segments[0])) segments.shift();
+    return { x: group.cx, top: segments[0].start, bottom: end, segments, text: segments.map(segment => segment.text).join('　') };
+  })
+    .filter(column => !/^[\d０-９\-－ー—\s　.]+$/.test(column.text))
+    .sort((a, b) => b.x - a.x);
+}
+
+function reconstructVertical(pages) {
+  const all = pages.flatMap(page => page.columns);
+  const body = weightedMode(pages.map(page => [page.body, page.columns.length])) || 10;
+  const pitch = median(pages.flatMap(page => page.columns.slice(1).map((column, i) => page.columns[i].x - column.x)).filter(gap => gap > body)) || body * 1.8;
+  const layout = detectCueLayout(all, body);
+  // ト書きが台詞より深く字下げされた台本なら、ふりがなで行間が広がっていても続きと判断できる
+  const deeper = all.filter(column => column.top > layout.start + body * 1.2 && column.top < layout.start + body * 5).length;
+  const spaced = pages.flatMap(page => page.columns.filter((column, i) => i > 0
+    && page.columns[i - 1].x - column.x > pitch * 1.45 && Math.abs(column.top - layout.start) <= body * 0.75)).length;
+  const reach = layout.type === 'gap' && deeper > spaced * 2 ? 3.2 : 1.45;
+  const output = [];
+  let cue = null;
+  let lastColumn = null;
+
+  for (const page of pages) {
+    const pageStart = output.length;
+    page.columns.forEach((column, index) => {
+      const contiguous = index === 0 || (lastColumn && lastColumn.x - column.x <= pitch * reach);
+      const previousColumn = lastColumn;
+      lastColumn = column;
+      const scene = sceneTitle(column);
+      if (scene) {
+        output.push({ scene });
+        cue = null;
+        return;
+      }
+      const head = readHead(column, layout, body);
+      if (head) {
+        cue = { speaker: head.speaker, text: head.text, dialogueTop: head.dialogueTop };
+        output.push(cue);
+        return;
+      }
+      if (cue && continues(cue, column, previousColumn, contiguous, layout, body)) cue.text += column.text;
+      else cue = null;
+    });
+    // 登場人物紹介のページ（「――説明」が並ぶ）は台詞に含めない
+    const added = output.slice(pageStart).filter(entry => entry.speaker);
+    if (added.length >= 2 && added.filter(entry => /^[―—─ー]{2}/.test(entry.text)).length >= added.length * 0.6) {
+      output.length = pageStart;
+      cue = null;
+    }
+  }
+
+  return output
+    .map(entry => (entry.scene ? `■ ${entry.scene}` : { ...entry, text: finishText(entry.text, layout) }))
+    .filter(entry => typeof entry === 'string' || entry.text)
+    .map(entry => (typeof entry === 'string' ? entry : `${entry.speaker}：${entry.text}`))
+    .join('\n\n');
+}
+
+// 台本の書式を見分ける：「」で台詞を囲む型か、役名の下を空ける型か
+function detectCueLayout(columns, body) {
+  const bracketTops = [];
+  for (const column of columns) {
+    const match = bracketHead(column.text);
+    if (match) bracketTops.push(column.top);
+  }
+  const pairs = [];
+  for (const column of columns) {
+    for (let i = 1; i < column.segments.length; i += 1) {
+      const start = column.segments[i].start;
+      const head = column.segments.slice(0, i).map(segment => segment.text).join('');
+      if (start - column.top > body * 11 || !isPossibleName(head)) break;
+      pairs.push({ top: column.top, start, head });
+    }
+  }
+  let best = null;
+  for (const seed of dedupe(pairs, pair => `${Math.round(pair.top / 4)}:${Math.round(pair.start / 4)}`)) {
+    const group = pairs.filter(pair => Math.abs(pair.top - seed.top) <= body * 0.6 && Math.abs(pair.start - seed.start) <= body * 0.6);
+    if (!best || group.length > best.count) best = { count: group.length, top: median(group.map(p => p.top)), start: median(group.map(p => p.start)) };
+  }
+  if (bracketTops.length >= 2 && bracketTops.length >= (best?.count || 0) * 0.6) {
+    return { type: 'bracket', top: weightedMode(bracketTops.map(top => [Math.round(top / 4) * 4, 1])) };
+  }
+  if (best && best.count >= 2) return { type: 'gap', top: best.top, start: best.start };
+  return { type: 'none', top: 0 };
+}
+
+function bracketHead(text) {
+  const match = text.match(/^([^「」『』。、！？!?…：:]{1,16}?)\s*[「『]/);
+  if (!match) return null;
+  const speaker = cleanName(match[1]);
+  return isPossibleName(speaker) ? { speaker, rest: text.slice(match[0].length - 1) } : null;
+}
+
+function readHead(column, layout, body) {
+  const colon = column.text.match(/^([^「」『』。、！？!?…：:]{1,14})[：:]\s*(.+)$/);
+  if (colon && isPossibleName(cleanName(colon[1])) && layout.type !== 'gap') return { speaker: cleanName(colon[1]), text: colon[2] };
+  if (layout.type === 'bracket') {
+    if (column.top > layout.top + body * 2.6) return null;
+    const head = bracketHead(column.text);
+    return head && { speaker: head.speaker, text: head.rest };
+  }
+  if (layout.type !== 'gap' || Math.abs(column.top - layout.top) > body * 0.7) return null;
+  let split = column.segments.findIndex(segment => segment.start >= layout.start - body * 0.7);
+  if (split < 0) split = 1;
+  if (split < 1 || split >= column.segments.length) return null;
+  const speaker = cleanName(column.segments.slice(0, split).map(segment => segment.text).join(''));
+  if (!isPossibleName(speaker)) return null;
+  return { speaker, text: column.segments.slice(split).map(segment => segment.text).join('　'), dialogueTop: column.segments[split].start };
+}
+
+function continues(cue, column, previousColumn, contiguous, layout, body) {
+  if (layout.type === 'bracket') return isOpen(cue.text) && column.top > layout.top + body * 0.5 && cue.text.length < 1500;
+  if (!contiguous || !previousColumn) return false;
+  return Math.abs(column.top - layout.start) <= body * 0.75 || Math.abs(column.top - (cue.dialogueTop ?? layout.start)) <= body * 0.75;
+}
+
+function isOpen(text) {
+  return (text.match(OPEN) || []).length > (text.match(CLOSE) || []).length;
+}
+
+function finishText(text, layout) {
+  // ふりがなや字間のために空いたすき間を詰める（文の切れ目の空白は残す）
+  let value = text.trim().replace(/(?<![！？!?。…」）)ッー―～〜])　+/g, '');
+  if (layout.type === 'bracket' && /^[「『]/.test(value)) {
+    // 外側の「」だけを外し、閉じた後ろのト書きは捨てる
+    let depth = 0;
+    let end = value.length;
+    for (let i = 0; i < value.length; i += 1) {
+      if (/[「『]/.test(value[i])) depth += 1;
+      else if (/[」』]/.test(value[i])) { depth -= 1; if (depth === 0) { end = i; break; } }
+    }
+    value = value.slice(1, end).trim();
+  }
+  return value;
+}
+
+function sceneTitle(column) {
+  const text = column.text.trim();
+  if (text.length > 34 || !SCENE_ROW.test(text) || /[「」。、]/.test(text)) return '';
+  return text.replace(/^[○◯●■□◆◇★☆#＃]\s*/, '').replace(/　+/g, ' ').trim();
+}
+
+function cleanName(value) {
+  return value.replace(/[\s　]/g, '').replace(/^[—―\-・]+|[—―\-・]+$/g, '');
+}
+
+function isPossibleName(value) {
+  const name = cleanName(value);
+  if (!name || Array.from(name).length > 12) return false;
+  if (/[。！？!?、：:「」『』…○◯●■♪]/.test(name)) return false;
+  if (SCENE_ROW.test(name)) return false;
+  if (/^[\d０-９]+$/.test(name) || !/[\p{L}\p{N}]/u.test(name)) return false;
+  return !/(?:は|が|を|に|で|と|も|へ|から|ながら|して|って|である|する|した|いる)$/.test(name) || Array.from(name).length <= 5;
+}
+
+function reconstructHorizontal(glyphs) {
+  const lines = [];
+  for (const glyph of glyphs.filter(item => item.kind === 'upright')) {
+    let line = lines.find(candidate => Math.abs(candidate.y - glyph.y) <= Math.max(2.5, glyph.size * 0.28));
+    if (!line) {
+      line = { y: glyph.y, items: [] };
+      lines.push(line);
+    }
+    line.items.push(glyph);
+  }
+  return lines.sort((a, b) => a.y - b.y).map(line => joinHorizontalLine(line.items)).filter(Boolean).join('\n');
+}
+
+function joinHorizontalLine(items) {
+  const sorted = items.sort((a, b) => a.x - b.x);
+  let result = '';
+  let previousEnd = null;
+  for (const item of sorted) {
+    if (previousEnd !== null) {
+      const gap = item.x - previousEnd;
+      if (gap > Math.max(24, item.size * 2.2)) result += '\t';
+      else if (gap > 2 && /[A-Za-z0-9]$/.test(result) && /^[A-Za-z0-9]/.test(item.text)) result += ' ';
+    }
+    result += item.text;
+    previousEnd = item.x + item.width;
+  }
+  return result.trim();
+}
+
+function multiply(m, n) {
+  return [
+    m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]
+  ];
+}
+
+function weightedMode(entries) {
+  const totals = new Map();
+  for (const [value, weight] of entries) totals.set(value, (totals.get(value) || 0) + weight);
+  return [...totals.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 0;
+}
+
+function dedupe(items, keyOf) {
+  return [...new Map(items.map(item => [keyOf(item), item])).values()];
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}

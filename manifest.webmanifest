@@ -1,0 +1,11 @@
+{
+  "name": "セリフパートナー β",
+  "short_name": "セリフパートナー",
+  "description": "俳優のための音声セリフ練習アプリ",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#100e0c",
+  "theme_color": "#17130f",
+  "lang": "ja",
+  "icons": [{ "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}
