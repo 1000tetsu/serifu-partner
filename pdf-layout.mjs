@@ -10,7 +10,7 @@ export function reconstructDocument(pageInputs) {
   const verticalPages = pages.filter(page => page.vertical);
   // 本文が縦書きの台本では、横書きの表紙・奥付は台詞ではないので読まない。
   if (verticalPages.length >= Math.max(1, pages.length * 0.4)) return reconstructVertical(verticalPages);
-  return pages.map(page => reconstructHorizontal(page.glyphs)).filter(Boolean).join('\n');
+  return reconstructHorizontalCues(pages) || pages.map(page => reconstructHorizontal(page.glyphs)).filter(Boolean).join('\n');
 }
 
 // 文字の対応表が壊れたPDF（画面では読めるが中身が別の文字）を見分ける。
@@ -54,6 +54,7 @@ function preparePage({ items, styles = {}, viewTransform = [1, 0, 0, -1, 0, 0], 
 function normalizeGlyphs(value) {
   return value
     .replace(/[\u2E80-\u2FDF\uFE10-\uFE19\uFE30-\uFE4F]/g, char => char.normalize('NFKC'))
+    .replace(/[｡-･]/g, char => char.normalize('NFKC'))
     .replace(/[\u48CD-\u4985]/g, char => LEGACY_VERTICAL[char] || char);
 }
 
@@ -146,7 +147,8 @@ function reconstructVertical(pages) {
   const all = pages.flatMap(page => page.columns);
   const body = weightedMode(pages.map(page => [page.body, page.columns.length])) || 10;
   const pitch = median(pages.flatMap(page => page.columns.slice(1).map((column, i) => page.columns[i].x - column.x)).filter(gap => gap > body)) || body * 1.8;
-  const layout = detectCueLayout(all, body);
+  let layout = detectCueLayout(all, body);
+  if (layout.type === 'none' && splitAttachedNames(all, body)) layout = detectCueLayout(all, body);
   layout.bottom = commonBottom(all, body);
   if (layout.type === 'gap') {
     layout.names = countHeadNames(all, layout, body);
@@ -223,6 +225,41 @@ function detectCueLayout(columns, body) {
   }
   if (best && best.count >= 2) return { type: 'gap', top: best.top, start: best.start };
   return { type: 'none', top: 0 };
+}
+
+// 「リンどこに？」のように役名と台詞がくっついた台本。行の頭で何度も繰り返され、
+// その直後の文字がばらばらな部分を役名とみなし、台詞と切り離す。
+function splitAttachedNames(columns, body) {
+  const top = weightedMode(columns.map(column => [Math.round(column.top / 4) * 4, 1]));
+  const rows = columns.filter(column => Math.abs(column.top - top) <= body * 0.7);
+  const joined = rows.map(column => column.text).join('');
+  if ((joined.match(/[ぁ-ん]/g) || []).length < joined.length * 0.15) return false; // 文字化けしたPDF
+  const names = repeatedPrefixes(rows.map(column => column.text));
+  const heads = rows.map(column => ({ column, name: names.find(name => column.text.startsWith(name) && column.text.length > name.length) })).filter(head => head.name);
+  if (names.length < 2 || heads.length < 8 || heads.length < rows.length * 0.6) return false;
+  for (const { column, name } of heads) {
+    const text = column.text.slice(name.length).trim();
+    column.segments = [{ start: column.top, text: name }, { start: column.top + body * (name.length + 1), text }];
+  }
+  return true;
+}
+
+function repeatedPrefixes(texts) {
+  const counts = new Map();
+  for (const text of texts) for (let n = 1; n <= 9 && n <= text.length; n += 1) counts.set(text.slice(0, n), (counts.get(text.slice(0, n)) || 0) + 1);
+  const names = [];
+  for (const [prefix, count] of counts) {
+    if (count < 4 || prefix.length < 2 || !isPlainName(prefix)) continue;
+    const next = new Map();
+    texts.filter(text => text.startsWith(prefix)).forEach(text => next.set(text[prefix.length], (next.get(text[prefix.length]) || 0) + 1));
+    if (next.size >= 3 && Math.max(...next.values()) <= count * 0.6) names.push(prefix);
+  }
+  // 「リン」と「リンマ」のように重なるときは、短いほう（本来の役名）を残す
+  return names.filter(name => !names.some(other => other !== name && name.startsWith(other)));
+}
+
+function isPlainName(value) {
+  return /^[ァ-ヶー一-龠々・A-Za-z０-９0-9]+$/.test(value) && isPossibleName(value);
 }
 
 function bracketHead(text) {
@@ -340,6 +377,162 @@ function isPossibleName(value) {
   if (SCENE_ROW.test(name)) return false;
   if (/^[\d０-９]+$/.test(name) || !/[\p{L}\p{N}]/u.test(name)) return false;
   return !/(?:は|が|を|に|で|と|も|へ|から|ながら|して|って|である|する|した|いる)$/.test(name) || Array.from(name).length <= 5;
+}
+
+// ---------- 横書きで「」のない台本 ----------
+// 「役名：台詞」、または役名のあとに少しだけすき間のある台本。段落・字下げ・見出しの大きさからト書きと分ける。
+// 当てはまらない台本では '' を返し、行をそのまま渡す。
+function reconstructHorizontalCues(pages) {
+  const body = weightedMode(pages.map(page => [page.body, page.glyphs.length])) || 10;
+  const sheets = pages.map(page => horizontalLines(page.glyphs, body)).filter(lines => lines.length);
+  const lines = sheets.flat();
+  if (lines.some(line => bracketHead(line.text)) && lines.filter(line => bracketHead(line.text)).length > lines.length * 0.2) return '';
+  if (lines.filter(line => line.text.includes('\t')).length > lines.length * 0.2) return ''; // 表のように列がそろった台本
+
+  const colon = countNames(lines.map(line => line.text.match(/^([^：:]{1,12}?)\s*[：:]/)?.[1]));
+  const spaced = countNames(lines.map(line => line.lead));
+  const style = total(colon) >= total(spaced) ? 'colon' : 'spaced';
+  const names = style === 'colon' ? colon : spaced;
+  // 「フラン電話：」のように、役名に短い注記が付いただけのものは役名に数えない
+  for (const [name, count] of [...names]) {
+    if ([...names].some(([other, most]) => other !== name && name.startsWith(other) && most >= count * 10 && name[other.length] !== 'の')) names.delete(name);
+  }
+  if (names.size < 2 || total(names) < 8 || total(names) < lines.length * 0.15) return '';
+  const known = [...names.keys()].sort((a, b) => b.length - a.length || names.get(b) - names.get(a));
+
+  const right = commonBottom(lines.map(line => ({ bottom: line.end })), body);
+  const full = line => line.end >= right - body * 2.6;
+  const pitch = median(sheets.flatMap(sheet => sheet.slice(1).filter((line, i) => full(sheet[i])).map(line => line.y - sheet[sheet.indexOf(line) - 1].y))) || body * 1.5;
+  const output = [];
+  let cue = null; // いま話している役
+  let last = null; // 直前の段落の種類：'cue' か 'direction'
+  let previous = null;
+  let owner = ''; // 「春 ベン」のような見出しに書かれた、独白する役
+
+  for (const sheet of sheets) {
+    const margin = median(sheet.filter(line => readHorizontalHead(line, known, style, true)).map(line => line.x)) || median(sheet.map(line => line.x));
+    sheet.forEach((line, index) => {
+      const before = previous;
+      previous = line;
+      if (line.size >= body * 1.35) {
+        output.push({ scene: line.text.replace(/\s+/g, ' ') });
+        owner = known.find(name => line.text.endsWith(name)) || '';
+        cue = null;
+        last = null;
+        return;
+      }
+      const newPage = index === 0;
+      const tight = before && (newPage ? full(before) : line.y - before.y <= pitch * 1.45);
+      const head = readHorizontalHead(line, known, style, Boolean(cue) && !(tight && before && full(before)), !tight);
+      if (head) {
+        cue = { speaker: head.speaker, text: head.text };
+        output.push(cue);
+        last = 'cue';
+        return;
+      }
+      if (/^[―ー─\-－\s]*(?:終わり|おわり|終|完|幕|了)[―ー─\-－\s]*$/.test(line.text)) { cue = null; owner = ''; last = 'direction'; return; }
+      if (tight && last) {
+        if (last === 'cue') cue.text += line.text;
+        return;
+      }
+      const speaking = cue?.speaker || owner;
+      const direction = line.x > margin + body * 0.4 && !(newPage && last === 'cue' && style === 'spaced')
+        || (style === 'spaced' && !looksSpoken(paragraphFrom(sheet, index, pitch), known));
+      if (!speaking || direction) { last = 'direction'; return; }
+      // 役名のない段落：ト書きをはさんで同じ人が話し続けている
+      if (cue && last === 'cue') cue.text += line.text;
+      else {
+        cue = { speaker: speaking, text: line.text };
+        output.push(cue);
+      }
+      last = 'cue';
+    });
+  }
+  return output.map(entry => (entry.scene ? `■ ${entry.scene}` : `${entry.speaker}：${entry.text.replace(/\t/g, '').trim()}`)).join('\n\n');
+}
+
+function horizontalLines(glyphs, body) {
+  const lines = [];
+  for (const glyph of glyphs.filter(item => item.kind === 'upright')) {
+    let line = lines.find(candidate => Math.abs(candidate.y - glyph.y) <= Math.max(3, glyph.size * 0.28));
+    if (!line) lines.push(line = { y: glyph.y, items: [] });
+    line.items.push(glyph);
+  }
+  return lines.sort((a, b) => a.y - b.y).map(({ y, items }) => {
+    const text = joinHorizontalLine(items); // items は左から順に並べ替えられる
+    const first = items[0];
+    const final = items[items.length - 1];
+    // 最初の語のあとに、すき間があるか（＝役名らしいか）
+    let count = 1;
+    while (count < items.length && items[count].x - (items[count - 1].x + items[count - 1].width) < body * 0.25) count += 1;
+    const word = first.text.match(/^(\S{1,8})[ 　]+\S/)?.[1];
+    const lead = word || (count < items.length ? items.slice(0, count).map(item => item.text).join('').trim() : '');
+    return { y, text, x: first.x, end: final.x + final.width, size: Math.max(...items.map(item => item.size)), lead: isPlainName(lead) && lead.length <= 8 ? lead : '' };
+  }).filter(line => line.text && !/^[\d０-９\-－\s]+$/.test(line.text));
+}
+
+function countNames(values) {
+  const counts = new Map();
+  values.filter(value => value && isPlainName(value.trim())).forEach(value => counts.set(value.trim(), (counts.get(value.trim()) || 0) + 1));
+  return new Map([...counts].filter(([, count]) => count >= 3));
+}
+
+function total(counts) {
+  return [...counts.values()].reduce((sum, count) => sum + count, 0);
+}
+
+// allowRare: 数回しか出ない役名も認めてよい場所か（台詞の途中の行ではない）
+// apart: 前の段落と離れているか
+function readHorizontalHead(line, known, style, allowRare, apart = false) {
+  const name = known.find(candidate => line.text.startsWith(candidate));
+  if (style === 'spaced') {
+    let lead = line.lead && (line.lead === name || (allowRare && line.lead.length >= 2)) ? line.lead : '';
+    const rest = name ? line.text.slice(name.length) : '';
+    if (name && lead && name.startsWith(lead)) lead = name; // 「シルビ ア…」のように役名の途中にすき間がある
+    // すき間がなくても「ローラ（続き）」「ミッチだろうな。」は台詞。「ミッチは…」はト書き
+    if (!lead && name && (/^[（(]/.test(rest) || (apart && rest && !/^[はがもをにのとへ、，・]/.test(rest)))) lead = name;
+    if (!lead && allowRare && apart) {
+      const noted = line.text.match(/^([^（()）]{2,8})[（(][^（()）]*[）)]./)?.[1];
+      if (noted && isPlainName(noted)) lead = noted;
+    }
+    return lead ? { speaker: usualSpelling(lead, known), text: line.text.slice(lead.length).trim() } : null;
+  }
+  const match = line.text.match(/^([^：:。、「『！？!?]{1,16}?)\s*[：:]\s*(.*)$/);
+  if (!match) return null;
+  const label = match[1].trim();
+  if (label === name) return { speaker: name, text: match[2] };
+  if (name) {
+    // 「フランとピップ：」は連名、「フラン去りながら：」は役名とト書き
+    const partner = known.find(other => label === `${name}と${other}`);
+    if (partner) return { speaker: `${name}・${partner}`, text: match[2] };
+    return { speaker: name, text: `（${label.slice(name.length).trim()}）${match[2]}` };
+  }
+  return allowRare && isPlainName(label) && label.length <= 6 ? { speaker: label, text: match[2] } : null;
+}
+
+// 読み取りの誤り「プランチ」「フランチ」を、ふだんの役名「ブランチ」にそろえる
+function usualSpelling(name, known) {
+  // 「シルビ」「シル」のような書きかけの役名
+  const whole = known.filter(other => other.startsWith(name));
+  if (whole.length === 1) return whole[0];
+  if (name.length < 3) return name;
+  const plain = value => value.normalize('NFD').replace(/[\u3099\u309A]/g, '');
+  return known.find(other => plain(other) === plain(name)) || name;
+}
+
+function paragraphFrom(sheet, index, pitch) {
+  let text = sheet[index].text;
+  for (let i = index + 1; i < sheet.length && sheet[i].y - sheet[i - 1].y <= pitch * 1.45; i += 1) text += sheet[i].text;
+  return text;
+}
+
+// 役名のない段落が、話し言葉か（ト書きではないか）
+function looksSpoken(text, known) {
+  const start = text.replace(/^間。\s*/, '');
+  if (known.some(name => start.startsWith(name) && /^[はがもをにのと]/.test(start.slice(name.length)))) return false;
+  const plain = text.replace(/[（(][^（）()]*[）)]/g, '');
+  if (/^(?:彼|彼女|二人|彼ら)[はがの]/.test(start) && !/[！？!?]|[わよねさぜぞ]。/.test(plain)) return false;
+  return /[！？!?]/.test(plain) || /(?:わ|よ|ね|の|さ|ぜ|ぞ|な|か|けど|から|です|ます|でしょう|だろう|ください)(?:。|…|$)/.test(plain);
 }
 
 function reconstructHorizontal(glyphs) {
